@@ -1,0 +1,14 @@
+{
+  "appId": "com.gamal.quranapp",
+  "appName": "القرآن الكريم",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_icon_config_sample",
+      "iconColor": "#d7b86a"
+    }
+  }
+}

@@ -1,0 +1,902 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CalculationMethod, Coordinates, PrayerTimes } from 'adhan';
+import { Capacitor } from '@capacitor/core';
+import { Geolocation } from '@capacitor/geolocation';
+import { LocalNotifications } from '@capacitor/local-notifications';
+import { Preferences } from '@capacitor/preferences';
+import reciterSnapshot from './data/mp3quran-reciter-cache.json';
+import { RECITER_PRIORITY } from './data/reciterPriority.js';
+import { SURAHS } from './data/surahs.js';
+import { APP_NAME, APK_URL, DEVELOPER_NAME, TELEGRAM_USERNAME, WHATSAPP_NUMBER } from './config.js';
+
+const THEMES = [
+  { id: 'emerald', name: 'الزمرد والذهب', hint: 'ملكي داكن', icon: '✦' },
+  { id: 'midnight', name: 'الأزرق والفضة', hint: 'ليل هادئ', icon: '☾' },
+  { id: 'ivory', name: 'العاج والرمل', hint: 'ورق دافئ', icon: '❋' },
+  { id: 'amoled', name: 'الأسود والذهب', hint: 'شاشة AMOLED', icon: '◈' },
+  { id: 'rose', name: 'الورد والعنابي', hint: 'ناعم وأنيق', icon: '❀' },
+  { id: 'sunset', name: 'غروب الصحراء', hint: 'ألوان دافئة', icon: '☼' }
+];
+const ADHANS = [
+  { id: 'mishary_yet_another', name: 'مشاري راشد العفاسي — أذان', file: 'mishary_yet_another.mp3' },
+  { id: 'ahmad_alnafees', name: 'أحمد النفيس', file: 'ahmad_alnafees.mp3' },
+  { id: 'mustafa_ozcan', name: 'حافظ مصطفى أوزجان', file: 'mustafa_ozcan.mp3' },
+  { id: 'karl_jenkins_mass_for_peace', name: 'كارل جينكينز — Mass for Peace', file: 'karl_jenkins_mass_for_peace.mp3' },
+  { id: 'mishary_onetv_dubai', name: 'مشاري العفاسي — أذان دبي One TV', file: 'mishary_onetv_dubai.mp3' },
+  { id: 'mishary_another', name: 'مشاري العفاسي — أذان آخر', file: 'mishary_another.mp3' },
+  { id: 'mansour_alzahrani', name: 'منصور الزهراني', file: 'mansour_alzahrani.mp3' }
+];
+const PRAYERS = [
+  { id: 'fajr', name: 'الفجر' },
+  { id: 'dhuhr', name: 'الظهر' },
+  { id: 'asr', name: 'العصر' },
+  { id: 'maghrib', name: 'المغرب' },
+  { id: 'isha', name: 'العشاء' }
+];
+const CITIES = [
+  { name: 'القاهرة', lat: 30.0444, lon: 31.2357, timeZone: 'Africa/Cairo' },
+  { name: 'الإسكندرية', lat: 31.2001, lon: 29.9187, timeZone: 'Africa/Cairo' },
+  { name: 'الجيزة', lat: 30.0131, lon: 31.2089, timeZone: 'Africa/Cairo' },
+  { name: 'المنصورة', lat: 31.0409, lon: 31.3785, timeZone: 'Africa/Cairo' },
+  { name: 'أسيوط', lat: 27.1809, lon: 31.1837, timeZone: 'Africa/Cairo' },
+  { name: 'السعودية - مكة', lat: 21.3891, lon: 39.8579, timeZone: 'Asia/Riyadh' },
+  { name: 'المدينة المنورة', lat: 24.5247, lon: 39.5692, timeZone: 'Asia/Riyadh' }
+];
+const DEFAULT_SETTINGS = {
+  city: CITIES[0],
+  coordinates: null,
+  adhanEnabled: true,
+  defaultVoice: ADHANS[0].id,
+  fajrVoice: ADHANS[0].id,
+  prayerSettings: Object.fromEntries(PRAYERS.map((prayer) => [prayer.id, { enabled: true, silent: false, offset: 0, voice: '' }]))
+};
+const normalizeArabic = (value) => value.normalize('NFD').replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/[ئىي]/g, 'ي').replace(/[ؤو]/g, 'و').replace(/\s+/g, '').trim();
+const arabicNameParts = (value) => {
+  const parts = value.normalize('NFD').replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/[ئىي]/g, 'ي').replace(/[ؤو]/g, 'و').split(/\s+/).filter(Boolean);
+  return parts.map((part, index) => {
+    if (part === 'عبد' && parts[index + 1]) return `عبد${parts[index + 1]}`;
+    if (index > 0 && parts[index - 1] === 'عبد') return '';
+    return part;
+  }).filter(Boolean);
+};
+const matchesArabicName = (priority, actual) => {
+  const expected = arabicNameParts(priority);
+  const found = arabicNameParts(actual);
+  return expected.length > 0 && expected.every((part) => found.includes(part));
+};
+const eligibleMoshaf = (moshaf) => moshaf.rewaya_id === 1 && Number(moshaf.surah_total) === 114 && String(moshaf.surah_list).split(',').length === 114;
+const allMoshafs = (data) => (data?.reciters || []).flatMap((reciter) => (reciter.moshaf || []).map((moshaf) => ({ ...moshaf, reciter })));
+
+function chooseReciters(data) {
+  const rows = (data?.reciters || []).map((reciter) => ({
+    ...reciter,
+    moshaf: (reciter.moshaf || []).find(eligibleMoshaf)
+  })).filter((reciter) => reciter.moshaf);
+  const ordered = [];
+  const used = new Set();
+  for (const name of RECITER_PRIORITY) {
+    const reciter = rows.find((candidate) => !used.has(candidate.id) && (
+      normalizeArabic(candidate.name) === normalizeArabic(name) || matchesArabicName(name, candidate.name)
+    ));
+    if (reciter && !used.has(reciter.id)) {
+      ordered.push(reciter);
+      used.add(reciter.id);
+    }
+  }
+  const remaining = rows.filter((reciter) => !used.has(reciter.id))
+    .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+  return [...ordered, ...remaining].slice(0, 100);
+}
+
+function readStored(key, fallback) {
+  try {
+    const value = localStorage.getItem(key);
+    return value ? JSON.parse(value) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveStored(key, value) {
+  localStorage.setItem(key, JSON.stringify(value));
+  if (Capacitor.isNativePlatform()) Preferences.set({ key, value: JSON.stringify(value) }).catch((error) => console.error('تعذر حفظ الإعدادات', error));
+}
+
+function timeText(date, timeZone) {
+  return new Intl.DateTimeFormat('ar-EG', { timeZone, hour: '2-digit', minute: '2-digit', hour12: true }).format(date);
+}
+
+function dateForLocation(timestamp, location, daysFromNow = 0) {
+  const timeZone = location.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: 'numeric', day: 'numeric' }).formatToParts(new Date(timestamp));
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return new Date(Number(values.year), Number(values.month) - 1, Number(values.day) + daysFromNow);
+}
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds)) return '00:00';
+  return `${Math.floor(seconds / 60).toString().padStart(2, '0')}:${Math.floor(seconds % 60).toString().padStart(2, '0')}`;
+}
+
+function Logo({ small = false }) {
+  return <span className={`brand-mark${small ? ' brand-mark-small' : ''}`} aria-hidden="true"><img src="/icons/icon.svg" alt="" /></span>;
+}
+
+function App() {
+  const [theme, setTheme] = useState(() => readStored('theme', 'emerald'));
+  const [page, setPage] = useState('home');
+  const [settings, setSettings] = useState(() => ({ ...DEFAULT_SETTINGS, ...readStored('quran-settings', {}) }));
+  const [reciterData, setReciterData] = useState(reciterSnapshot);
+  const [quran, setQuran] = useState(null);
+  const [reciterTab, setReciterTab] = useState('hafs');
+  const [reciterSearch, setReciterSearch] = useState('');
+  const [activeLetter, setActiveLetter] = useState('');
+  const [selectedReciter, setSelectedReciter] = useState(null);
+  const [selectedSurah, setSelectedSurah] = useState(1);
+  const [favorites, setFavorites] = useState(() => readStored('favorites', []));
+  const [quranSearch, setQuranSearch] = useState('');
+  const [fontSize, setFontSize] = useState(() => readStored('quran-font-size', 26));
+  const [bookmark, setBookmark] = useState(() => readStored('quran-bookmark', { surah: 1, ayah: 1 }));
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [adhanPageTab, setAdhanPageTab] = useState('voices');
+  const [notice, setNotice] = useState('');
+  const [activeVoice, setActiveVoice] = useState('');
+  const [playing, setPlaying] = useState(false);
+  const [hasAudio, setHasAudio] = useState(false);
+  const [playerOpen, setPlayerOpen] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [speed, setSpeed] = useState(1);
+  const [repeat, setRepeat] = useState(false);
+  const [sleepMinutes, setSleepMinutes] = useState(0);
+  const [customAdhanUrl, setCustomAdhanUrl] = useState('');
+  const [audioBookmark, setAudioBookmark] = useState(() => readStored('audio-playback-position', null));
+  const [prayerClock, setPrayerClock] = useState(Date.now());
+  const [scheduleDate, setScheduleDate] = useState(() => new Date().toDateString());
+  const [surahQueue, setSurahQueue] = useState([]);
+  const audioRef = useRef(null);
+  const fallbackAudioRef = useRef(false);
+  const pendingAudioPositionRef = useRef(0);
+  const lastAudioSaveRef = useRef(0);
+  const playAdhanRef = useRef(null);
+  const mushafRef = useRef(null);
+  const selectedMoshaf = selectedReciter?.moshaf;
+  const native = Capacitor.isNativePlatform();
+
+  const hafsReciters = useMemo(() => chooseReciters(reciterData), [reciterData]);
+  const riwayat = useMemo(() => allMoshafs(reciterData).filter((entry) => entry.rewaya_id !== 1), [reciterData]);
+  const activeLocation = settings.coordinates || settings.city;
+  const prayerTimes = useMemo(() => {
+    try {
+      const date = dateForLocation(prayerClock, activeLocation);
+      const coordinates = new Coordinates(activeLocation.lat, activeLocation.lon);
+      return new PrayerTimes(coordinates, date, CalculationMethod.Egyptian());
+    } catch (error) {
+      console.error('تعذر حساب مواقيت الصلاة', error);
+      return null;
+    }
+  }, [activeLocation, prayerClock]);
+  const prayerRows = useMemo(() => prayerTimes ? PRAYERS.map((prayer) => ({ ...prayer, time: prayerTimes[prayer.id] })) : [], [prayerTimes]);
+  const nextPrayer = prayerRows.find((prayer) => prayer.time > prayerClock) || (prayerRows[0] ? { ...prayerRows[0], time: new Date(prayerRows[0].time.getTime() + 86400000) } : null);
+  const surah = SURAHS.find((item) => item.number === selectedSurah);
+  const verses = quran?.surahs[selectedSurah - 1]?.ayahs || [];
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    saveStored('theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    saveStored('quran-settings', settings);
+  }, [settings]);
+
+  useEffect(() => {
+    const onPrompt = (event) => {
+      event.preventDefault();
+      setInstallPrompt(event);
+    };
+    window.addEventListener('beforeinstallprompt', onPrompt);
+    return () => window.removeEventListener('beforeinstallprompt', onPrompt);
+  }, []);
+
+  useEffect(() => {
+    const stored = localStorage.getItem('mp3quran-reciter-cache');
+    if (stored) {
+      try { setReciterData(JSON.parse(stored)); } catch (error) { console.error('تعذر قراءة ذاكرة القراء', error); }
+      return;
+    }
+    fetch('https://mp3quran.net/api/v3/reciters?language=ar')
+      .then((response) => {
+        if (!response.ok) throw new Error(`MP3Quran HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((data) => {
+        if (!Array.isArray(data.reciters)) throw new Error('استجابة قائمة القراء غير صالحة');
+        setReciterData(data);
+        localStorage.setItem('mp3quran-reciter-cache', JSON.stringify(data));
+      })
+      .catch((error) => console.warn('هنستخدم قائمة القراء المحفوظة داخل التطبيق', error));
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setPrayerClock(now);
+      setScheduleDate((current) => current === new Date(now).toDateString() ? current : new Date(now).toDateString());
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (page !== 'mushaf' || quran) return;
+    import('./data/quran.json')
+      .then((module) => setQuran(module.default))
+      .catch((error) => {
+        console.error('تعذر تحميل نص المصحف', error);
+        showNotice('حصلت مشكلة في تحميل نص المصحف. حدّث الصفحة وحاول تاني.');
+      });
+  }, [page, quran]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !playing || sleepMinutes <= 0) return undefined;
+    const timer = window.setTimeout(() => {
+      audio.pause();
+      setPlaying(false);
+      setSleepMinutes(0);
+      setNotice('انتهى مؤقّت النوم');
+    }, sleepMinutes * 60000);
+    return () => window.clearTimeout(timer);
+  }, [sleepMinutes, playing]);
+
+  useEffect(() => () => {
+    if (customAdhanUrl) URL.revokeObjectURL(customAdhanUrl);
+  }, [customAdhanUrl]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !('mediaSession' in navigator) || activeVoice) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: surah?.name || 'تلاوة القرآن الكريم',
+      artist: selectedReciter?.name || 'القرآن الكريم',
+      album: APP_NAME,
+      artwork: [{ src: '/icons/icon.svg', sizes: '512x512', type: 'image/svg+xml' }]
+    });
+    navigator.mediaSession.setActionHandler('play', () => audio.play().then(() => setPlaying(true)).catch((error) => console.error('تعذر تشغيل التلاوة', error)));
+    navigator.mediaSession.setActionHandler('pause', () => { audio.pause(); setPlaying(false); });
+    navigator.mediaSession.setActionHandler('previoustrack', () => changeSurah(-1));
+    navigator.mediaSession.setActionHandler('nexttrack', () => changeSurah(1));
+  }, [activeVoice, selectedReciter, selectedSurah]);
+
+  useEffect(() => {
+    if (!native || !settings.adhanEnabled) return;
+    scheduleNotifications().catch((error) => {
+      console.error('تعذر جدولة الأذان', error);
+      setNotice('حصلت مشكلة في جدولة التنبيهات. راجع صلاحيات الإشعارات والمنبّهات الدقيقة.');
+    });
+  }, [native, settings, scheduleDate]);
+
+  useEffect(() => {
+    if (!native) return undefined;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && settings.adhanEnabled) {
+        scheduleNotifications(false).catch((error) => {
+          console.error('تعذر تحديث تنبيهات الصلاة عند العودة للتطبيق', error);
+          setNotice('تعذر تحديث مواعيد الأذان. افتح إعدادات التنبيهات وحاول مرة أخرى.');
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [native, settings]);
+
+  useEffect(() => {
+    if (!native) return undefined;
+    let listener;
+    LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
+      const file = event.notification.extra?.voice;
+      const voice = ADHANS.find((item) => item.file === file) || ADHANS[0];
+      setPage('adhan');
+      playAdhanRef.current?.(voice);
+    }).then((handle) => { listener = handle; }).catch((error) => console.error('تعذر ربط فتح إشعار الأذان', error));
+    return () => { listener?.remove(); };
+  }, [native]);
+
+  const setSetting = (key, value) => setSettings((current) => ({ ...current, [key]: value }));
+
+  function showNotice(message) {
+    setNotice(message);
+    window.setTimeout(() => setNotice(''), 5000);
+  }
+
+  function toggleFavorite(kind, id) {
+    const key = `${kind}-${id}`;
+    setFavorites((current) => {
+      const next = current.includes(key) ? current.filter((entry) => entry !== key) : [...current, key];
+      saveStored('favorites', next);
+      return next;
+    });
+  }
+
+  function isFavorite(kind, id) {
+    return favorites.includes(`${kind}-${id}`);
+  }
+
+  async function scheduleNotifications(openSystemSettings = true) {
+    const permission = await LocalNotifications.checkPermissions();
+    const granted = permission.display === 'granted' ? permission : await LocalNotifications.requestPermissions();
+    if (granted.display !== 'granted') {
+      showNotice(openSystemSettings ? 'إشعارات الأذان مقفولة. هفتح إعداداتها عشان تسمح بيها.' : 'فعّل إشعارات التطبيق من إعدادات أندرويد عشان الأذان يشتغل.');
+      const settingsPlugin = window.Capacitor?.Plugins?.AdhanSettings;
+      if (openSystemSettings && settingsPlugin?.openNotificationSettings) await settingsPlugin.openNotificationSettings();
+      return;
+    }
+    const exact = await LocalNotifications.checkExactNotificationSetting();
+    if (exact.exact_alarm !== 'granted') {
+      showNotice(openSystemSettings ? 'لازم تسمح بالمنبّهات الدقيقة عشان الأذان ييجي في وقته. هفتح الإعداد دلوقتي.' : 'المنبّهات الدقيقة لسه مش مفعّلة؛ فعّلها من إعدادات أندرويد.');
+      if (openSystemSettings) await LocalNotifications.changeExactNotificationSetting();
+      return;
+    }
+    await LocalNotifications.createChannel({
+      id: 'adhan-silent',
+      name: 'تنبيهات الصلاة الصامتة',
+      description: 'إشعار بموعد الصلاة بدون صوت',
+      importance: 2,
+      sound: undefined,
+      vibration: false
+    });
+    for (const voice of ADHANS) {
+      await LocalNotifications.createChannel({
+        id: `adhan-${voice.id}`,
+        name: `الأذان - ${voice.name}`,
+        description: `تنبيه الصلاة بصوت ${voice.name}`,
+        importance: 5,
+        sound: voice.id,
+        vibration: true
+      });
+    }
+    const pending = await LocalNotifications.getPending();
+    if (pending.notifications.length) await LocalNotifications.cancel({ notifications: pending.notifications });
+    const schedule = [];
+    const today = new Date();
+    const coordinates = new Coordinates(activeLocation.lat, activeLocation.lon);
+    const method = CalculationMethod.Egyptian();
+    for (let day = 0; day < 7; day += 1) {
+      const date = dateForLocation(today.getTime(), activeLocation, day);
+      const calculated = new PrayerTimes(coordinates, date, method);
+      PRAYERS.forEach((prayer, index) => {
+        const preferences = settings.prayerSettings[prayer.id] || {};
+        if (!preferences.enabled) return;
+        const at = new Date(calculated[prayer.id].getTime() + Number(preferences.offset || 0) * 60000);
+        if (at <= new Date()) return;
+        const voiceId = preferences.voice || (prayer.id === 'fajr' ? settings.fajrVoice : settings.defaultVoice);
+        const voice = ADHANS.find((item) => item.id === voiceId) || ADHANS[0];
+        schedule.push({
+          id: (date.getDate() * 10000) + (day * 100) + index + 10,
+          title: `حان الآن موعد صلاة ${prayer.name}`,
+          body: preferences.silent ? 'حيّ على الصلاة' : `استعد للصلاة — ${settings.city?.name || 'موقعك الحالي'}`,
+          schedule: { at, allowWhileIdle: true },
+          channelId: preferences.silent ? 'adhan-silent' : `adhan-${voice.id}`,
+          sound: preferences.silent ? undefined : voice.id,
+          extra: { prayerId: prayer.id, voice: voice.file }
+        });
+      });
+    }
+    if (schedule.length) await LocalNotifications.schedule({ notifications: schedule });
+  }
+
+  async function chooseCurrentLocation() {
+    try {
+      const permission = await Geolocation.requestPermissions();
+      if (permission.location !== 'granted' && permission.coarseLocation !== 'granted') throw new Error('لم يتم السماح بالموقع');
+      const position = await Geolocation.getCurrentPosition({ enableHighAccuracy: true, timeout: 15000 });
+      setSetting('coordinates', { lat: position.coords.latitude, lon: position.coords.longitude, name: 'موقعي الحالي' });
+      showNotice('تم تحديد موقعك وحساب المواقيت محليًا');
+    } catch (error) {
+      console.error('تعذر تحديد الموقع', error);
+      showNotice('مش قادر أحدد موقعك. اختار المدينة يدويًا.');
+    }
+  }
+
+  function updatePrayerSettings(prayerId, changes) {
+    setSettings((current) => ({
+      ...current,
+      prayerSettings: { ...current.prayerSettings, [prayerId]: { ...current.prayerSettings[prayerId], ...changes } }
+    }));
+  }
+
+  function buildSurahUrl(item, number) {
+    const available = String(item.surah_list).split(',').map(Number);
+    if (!available.includes(number)) throw new Error('السورة غير متاحة لهذا المصحف');
+    return `${item.server}${String(number).padStart(3, '0')}.mp3`;
+  }
+
+  async function playSurah(number, reciter = selectedReciter, queue = null) {
+    const item = reciter?.moshaf;
+    if (!item) {
+      showNotice('اختار قارئًا من قائمة القراء الأول');
+      return;
+    }
+    try {
+      const list = queue || String(item.surah_list).split(',').map(Number);
+      const url = buildSurahUrl(item, number);
+      setSelectedReciter(reciter);
+      setSelectedSurah(number);
+      setSurahQueue(list);
+      setActiveVoice('');
+      fallbackAudioRef.current = false;
+      pendingAudioPositionRef.current = audioBookmark?.reciterId === reciter.id && audioBookmark?.surah === number ? Number(audioBookmark.time || 0) : 0;
+      setCurrentTime(0);
+      if (audioRef.current) {
+        setHasAudio(true);
+        audioRef.current.src = url;
+        audioRef.current.playbackRate = speed;
+        await audioRef.current.play();
+        setPlaying(true);
+      }
+    } catch (error) {
+      console.error('تعذر تشغيل التلاوة', error);
+      showNotice('تعذر تشغيل هذا الملف حاليًا. جرّب قارئًا أو سورة أخرى.');
+    }
+  }
+
+  async function playAdhan(voice) {
+    try {
+      setActiveVoice(voice.id);
+      setPlaying(false);
+      if (audioRef.current) {
+        setHasAudio(true);
+        audioRef.current.src = `/adhans/${voice.file}`;
+        audioRef.current.currentTime = 0;
+        await audioRef.current.play();
+        setPlaying(true);
+      }
+    } catch (error) {
+      console.error('تعذر تشغيل ملف الأذان', error);
+      setHasAudio(false);
+      showNotice('تعذر تشغيل ملف الأذان. افحص اتصالك أو جرّب ملفًا آخر.');
+    }
+  }
+  playAdhanRef.current = playAdhan;
+
+  async function changeSurah(direction) {
+    const list = surahQueue.length ? surahQueue : String(selectedMoshaf?.surah_list || '').split(',').map(Number);
+    if (!list.length) return;
+    const currentIndex = list.indexOf(selectedSurah);
+    const next = list[(currentIndex + direction + list.length) % list.length];
+    await playSurah(next, selectedReciter, list);
+  }
+
+  function handleAudioEnded() {
+    if (activeVoice) {
+      if (repeat && audioRef.current) {
+        audioRef.current.currentTime = 0;
+        audioRef.current.play().catch((error) => console.error('تعذر إعادة التشغيل', error));
+        return;
+      }
+      setPlaying(false);
+      setActiveVoice('');
+      setHasAudio(false);
+      return;
+    }
+    if (repeat) {
+      playSurah(selectedSurah, selectedReciter, surahQueue);
+      return;
+    }
+    changeSurah(1);
+  }
+
+  function handleAudioError() {
+    if (activeVoice || fallbackAudioRef.current || !selectedSurah) {
+      setPlaying(false);
+      setHasAudio(false);
+      if (activeVoice) showNotice('ملف الصوت مش متاح على الجهاز. اتأكد إن ملف الأذان موجود.');
+      return;
+    }
+    fallbackAudioRef.current = true;
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.src = `https://cdn.islamic.network/quran/audio-surah/128/ar.alafasy/${selectedSurah}.mp3`;
+    audio.play().then(() => {
+      setPlaying(true);
+      showNotice('القارئ الأساسي غير متاح؛ بنشغّل التلاوة البديلة من Islamic Network.');
+    }).catch((error) => {
+      console.error('تعذر تشغيل مصدر التلاوة البديل', error);
+      setPlaying(false);
+      setHasAudio(false);
+      showNotice('مصدر التلاوة غير متاح حاليًا. جرّب الاتصال بالإنترنت.');
+    });
+  }
+
+  async function togglePlayback() {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (audio.paused) {
+      try {
+        await audio.play();
+        setPlaying(true);
+      } catch (error) {
+        console.error('تعذر تشغيل الصوت', error);
+        showNotice('تعذر تشغيل الصوت. جرّب الضغط على تشغيل مرة أخرى.');
+      }
+    } else {
+      audio.pause();
+      setPlaying(false);
+    }
+  }
+
+  async function installSite() {
+    if (installPrompt) {
+      await installPrompt.prompt();
+      setInstallPrompt(null);
+    } else {
+      showNotice('من قائمة المتصفح اختار «إضافة إلى الشاشة الرئيسية» لتثبيت الموقع.');
+    }
+  }
+
+  function openSurah(number) {
+    setSelectedSurah(number);
+    setPage('surahs');
+  }
+
+  function pickReciter(reciter) {
+    setSelectedReciter(reciter);
+    setPage('surahs');
+  }
+
+  function remainingCountdown() {
+    if (!nextPrayer) return '--:--:--';
+    const milliseconds = Math.max(0, nextPrayer.time.getTime() - prayerClock);
+    const hours = Math.floor(milliseconds / 3600000);
+    const minutes = Math.floor((milliseconds % 3600000) / 60000);
+    const seconds = Math.floor((milliseconds % 60000) / 1000);
+    return [hours, minutes, seconds].map((part) => String(part).padStart(2, '0')).join(':');
+  }
+
+  const visibleReciters = useMemo(() => {
+    if (reciterTab === 'riwayat') return riwayat.filter((entry) => normalizeArabic(entry.reciter.name).includes(normalizeArabic(reciterSearch)));
+    return hafsReciters.filter((entry) => {
+      const matchesSearch = normalizeArabic(entry.name).includes(normalizeArabic(reciterSearch));
+      const matchesLetter = !activeLetter || entry.letter === activeLetter || entry.name.startsWith(activeLetter);
+      return matchesSearch && matchesLetter;
+    });
+  }, [activeLetter, hafsReciters, reciterSearch, reciterTab, riwayat]);
+
+  const foundVerses = useMemo(() => {
+    if (!quranSearch.trim() || !quran) return [];
+    const query = normalizeArabic(quranSearch);
+    const results = [];
+    quran.surahs.forEach((item, surahIndex) => item.ayahs.forEach((ayah, ayahIndex) => {
+      if (normalizeArabic(ayah.text).includes(query) && results.length < 60) results.push({ surah: surahIndex + 1, ayah: ayahIndex + 1, text: ayah.text });
+    }));
+    return results;
+  }, [quranSearch]);
+
+  function Header() {
+    return (
+      <header className="topbar">
+        <button className="brand-button" onClick={() => setPage('home')} aria-label="الرئيسية">
+          <Logo small />
+          <span><b>{APP_NAME}</b><small>رفيق يومك مع القرآن</small></span>
+        </button>
+        <div className="header-actions">
+          <button className="icon-button" onClick={() => setSettingsOpen(true)} aria-label="الإعدادات">⚙</button>
+          <button className="install-small" onClick={installSite}>تثبيت التطبيق</button>
+        </div>
+      </header>
+    );
+  }
+
+  function PrayerStrip() {
+    return (
+      <section className="prayer-strip">
+        <div className="prayer-strip-heading">
+          <span className="eyebrow">مواقيت الصلاة · {settings.coordinates?.name || settings.city?.name}</span>
+          <button className="text-button" onClick={() => setPage('prayer')}>كل المواقيت ←</button>
+        </div>
+        <div className="prayer-times">
+          {prayerRows.map((item) => <button key={item.id} className={`prayer-time${nextPrayer?.id === item.id ? ' next-prayer' : ''}`} onClick={() => setPage('prayer')}>
+            <span>{item.name}</span><b>{timeText(item.time, activeLocation.timeZone)}</b>
+          </button>)}
+        </div>
+        <div className="countdown-row">
+          <span>الصلاة القادمة: <b>{nextPrayer?.name || '—'}</b></span>
+          <strong dir="ltr">{remainingCountdown()}</strong>
+        </div>
+      </section>
+    );
+  }
+
+  function HomePage() {
+    const audioReciter = audioBookmark && hafsReciters.find((item) => String(item.id) === String(audioBookmark.reciterId));
+    return (
+      <div className="page home-page">
+        <section className="hero-panel pattern-bg">
+          <div className="hero-copy">
+            <span className="eyebrow">نُورٌ عَلَى نُورٍ</span>
+            <h1>كل يوم،<br /><em>خطوة أقرب.</em></h1>
+            <p>افتح صفحة، استمع لتلاوة، وخلي وقت الصلاة دايمًا قدامك.</p>
+            <div className="hero-actions">
+              <button className="button button-gold" onClick={() => setPage('mushaf')}>اقرأ القرآن <span>←</span></button>
+              <button className="button button-outline" onClick={() => setPage('reciters')}>استمع للتلاوات</button>
+            </div>
+          </div>
+          <div className="hero-ornament" aria-hidden="true"><Logo /></div>
+          <div className="hero-verse">﴿ وَاذْكُر رَّبَّكَ إِذَا نَسِيتَ ﴾<small>سورة الكهف · ٢٤</small></div>
+        </section>
+        <PrayerStrip />
+        <div className="section-heading">
+          <div><span className="eyebrow">ابدأ رحلتك</span><h2>وجهتك اليوم</h2></div>
+          <button className="text-button" onClick={() => setSettingsOpen(true)}>اختار شكل التطبيق ⚙</button>
+        </div>
+        <div className="feature-grid">
+          <button className="feature-card feature-reciter" onClick={() => setPage('reciters')}><span className="feature-icon">♫</span><span className="feature-title">أصوات تحبها</span><small>١٠٠ قارئ · رواية حفص</small><span className="feature-arrow">←</span></button>
+          <button className="feature-card feature-mushaf" onClick={() => setPage('mushaf')}><span className="feature-icon">۞</span><span className="feature-title">مصحفك معك</span><small>النص العثماني كاملًا</small><span className="feature-arrow">←</span></button>
+          <button className="feature-card feature-prayer" onClick={() => setPage('prayer')}><span className="feature-icon">☼</span><span className="feature-title">على موعد الصلاة</span><small>حساب محلي لموقعك</small><span className="feature-arrow">←</span></button>
+        </div>
+        <div className="section-heading section-heading-tight">
+          <div><span className="eyebrow">ختمتك مستنياك</span><h2>آخر موضع قراءة</h2></div>
+          <button className="text-button" onClick={() => { setSelectedSurah(bookmark.surah); setPage('mushaf'); }}>تابع القراءة ←</button>
+        </div>
+        <button className="continue-card" onClick={() => { setSelectedSurah(bookmark.surah); setPage('mushaf'); }}>
+          <span className="continue-medallion">۞</span><span><small>{SURAHS[bookmark.surah - 1]?.name || 'الفاتحة'}</small><b>الآية رقم {bookmark.ayah}</b></span><span className="continue-progress"><i /></span><span className="arrow-circle">←</span>
+        </button>
+        {audioReciter && <button className="continue-card audio-continue-card" onClick={() => playSurah(audioBookmark.surah, audioReciter)}>
+          <span className="continue-medallion">♫</span><span><small>استكمل استماعك · {audioReciter.name}</small><b>{SURAHS[audioBookmark.surah - 1]?.name} · {formatDuration(audioBookmark.time)}</b></span><span className="continue-progress"><i /></span><span className="arrow-circle">▶</span>
+        </button>}
+      </div>
+    );
+  }
+
+  function RecitersPage() {
+    const letters = [...new Set(hafsReciters.map((reciter) => reciter.letter).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ar'));
+    return (
+      <div className="page">
+        <div className="page-title"><span className="eyebrow">أصوات من أنحاء العالم الإسلامي</span><h1>القرّاء</h1><p>اختر صوتًا يرافق تلاوتك. المصاحف كاملة برواية حفص.</p></div>
+        <div className="segmented">
+          <button className={reciterTab === 'hafs' ? 'selected' : ''} onClick={() => setReciterTab('hafs')}>حفص كامل · ١٠٠</button>
+          <button className={reciterTab === 'riwayat' ? 'selected' : ''} onClick={() => setReciterTab('riwayat')}>روايات أخرى · {riwayat.length}</button>
+        </div>
+        <label className="search-field"><span>⌕</span><input value={reciterSearch} onChange={(event) => setReciterSearch(event.target.value)} placeholder="ابحث عن اسم القارئ..." /></label>
+        {reciterTab === 'hafs' && <div className="letters-filter"><button className={!activeLetter ? 'active' : ''} onClick={() => setActiveLetter('')}>الكل</button>{letters.map((letter) => <button key={letter} className={activeLetter === letter ? 'active' : ''} onClick={() => setActiveLetter(letter)}>{letter}</button>)}</div>}
+        <div className="reciter-grid">
+          {visibleReciters.map((entry) => {
+            const reciter = reciterTab === 'riwayat' ? entry.reciter : entry;
+            const moshaf = reciterTab === 'riwayat' ? entry : entry.moshaf;
+            const favoriteId = reciterTab === 'riwayat' ? `${reciter.id}-${moshaf.id}` : reciter.id;
+            return <article className="reciter-card" key={`${reciter.id}-${moshaf.id}`}>
+              <button className={`favorite-button${isFavorite('r', favoriteId) ? ' favorite-on' : ''}`} onClick={() => toggleFavorite('r', favoriteId)} aria-label="إضافة للمفضلة">♡</button>
+              <button className="reciter-main" onClick={() => pickReciter({ ...reciter, moshaf })}>
+                <span className="avatar">{reciter.name.trim().charAt(0)}</span>
+                <span className="reciter-details"><b>{reciter.name}</b><small>{moshaf.name || 'حفص عن عاصم'} · {reciterTab === 'riwayat' ? 'رواية أخرى' : '١١٤ سورة'}</small></span>
+                <span className="play-disc">▶</span>
+              </button>
+            </article>;
+          })}
+        </div>
+        {visibleReciters.length === 0 && <div className="empty-state">ملقيناش قارئ بالاسم ده.</div>}
+        <p className="source-note">قائمة القراء من MP3Quran.net، ويتم تحديثها وحفظها على جهازك.</p>
+      </div>
+    );
+  }
+
+  function SurahsPage() {
+    const available = String(selectedMoshaf?.surah_list || '').split(',').map(Number);
+    return (
+      <div className="page">
+        <div className="page-title"><span className="eyebrow">المصحف الصوتي</span><h1>السور</h1><p>{selectedReciter ? `تلاوة القارئ ${selectedReciter.name}` : 'اختار قارئًا عشان تسمع السور بصوته.'}</p></div>
+        {!selectedReciter && <button className="button button-gold" onClick={() => setPage('reciters')}>اختيار قارئ</button>}
+        {selectedReciter && <div className="selected-reciter"><span className="avatar">{selectedReciter.name.charAt(0)}</span><div><b>{selectedReciter.name}</b><small>{selectedMoshaf?.name} · {available.length} سورة</small></div><button className="text-button" onClick={() => setPage('reciters')}>تغيير</button></div>}
+        <div className="surah-list">
+          {SURAHS.filter((item) => !selectedReciter || available.includes(item.number)).map((item) => (
+            <article key={item.number} className={`surah-row${selectedSurah === item.number ? ' surah-current' : ''}`}>
+              <button className="surah-open" onClick={() => { setSelectedSurah(item.number); if (selectedReciter) playSurah(item.number); else setPage('mushaf'); }}>
+                <span className="surah-number">{String(item.number).padStart(3, '0')}</span><span className="surah-name">{item.name}<small>سورة {item.number < 87 ? 'مكية' : 'مدنية'}</small></span>
+              </button>
+              <button className={`favorite-button${isFavorite('s', item.number) ? ' favorite-on' : ''}`} onClick={() => toggleFavorite('s', item.number)} aria-label="إضافة للمفضلة">♡</button>
+              {selectedReciter && <button className="play-small" onClick={() => playSurah(item.number)}>▶</button>}
+            </article>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  function MushafPage() {
+    const list = quran?.surahs[selectedSurah - 1];
+    return (
+      <div className="page mushaf-page" ref={mushafRef}>
+        <div className="page-title mushaf-title"><span className="eyebrow">مصحف المدينة · النص العثماني</span><h1>اقرأ على مهل</h1></div>
+        <div className="mushaf-controls">
+          <button className="button button-outline" onClick={() => setSelectedSurah(Math.max(1, selectedSurah - 1))}>السورة السابقة</button>
+          <select value={selectedSurah} onChange={(event) => setSelectedSurah(Number(event.target.value))}>{SURAHS.map((item) => <option key={item.number} value={item.number}>{item.name}</option>)}</select>
+          <button className="button button-outline" onClick={() => setSelectedSurah(Math.min(114, selectedSurah + 1))}>التالية</button>
+          <label className="font-control">حجم الخط <input type="range" min="20" max="42" value={fontSize} onChange={(event) => { setFontSize(Number(event.target.value)); saveStored('quran-font-size', Number(event.target.value)); }} /></label>
+        </div>
+        <div className="mushaf-sheet">
+          <div className="mushaf-surah-name"><span>۞</span><h2>{list?.name}</h2><span>۞</span></div>
+          {selectedSurah !== 1 && selectedSurah !== 9 && <p className="basmala">بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ</p>}
+          {quran ? <div className="quran-text" style={{ fontSize: `${fontSize}px` }}>
+            {verses.map((ayah) => <React.Fragment key={ayah.number}><span>{ayah.text} </span><span className="ayah-marker">۞{ayah.number}۞</span> </React.Fragment>)}
+          </div> : <div className="skeleton-lines" aria-label="جاري تحميل نص المصحف"><i /><i /><i /><i /></div>}
+          <div className="mushaf-bottom">
+            <button className="button button-outline" onClick={() => { setBookmark({ surah: selectedSurah, ayah: verses.length }); saveStored('quran-bookmark', { surah: selectedSurah, ayah: verses.length }); showNotice('اتحفظ آخر موضع قراءة'); }}>احفظ موضع القراءة</button>
+            {selectedReciter && <button className="button button-gold" onClick={() => playSurah(selectedSurah)}>استمع للسورة ♫</button>}
+          </div>
+        </div>
+        <div className="search-section">
+          <h2>ابحث في القرآن</h2>
+          <label className="search-field"><span>⌕</span><input value={quranSearch} onChange={(event) => setQuranSearch(event.target.value)} placeholder="اكتب كلمة من الآية..." /></label>
+          {quranSearch && <div className="search-results">{foundVerses.map((result) => <button key={`${result.surah}-${result.ayah}`} onClick={() => { setSelectedSurah(result.surah); setBookmark({ surah: result.surah, ayah: result.ayah }); mushafRef.current?.scrollIntoView({ behavior: 'smooth' }); }}><span>{result.text}</span><small>{SURAHS[result.surah - 1].name} · آية {result.ayah}</small></button>)}{foundVerses.length === 0 && <small>مفيش نتائج مطابقة.</small>}</div>}
+        </div>
+        <p className="tanzil-credit">Quran text: <a href="https://tanzil.net" target="_blank" rel="noreferrer">Tanzil Project (tanzil.net)</a></p>
+      </div>
+    );
+  }
+
+  function PrayerPage() {
+    return (
+      <div className="page">
+        <div className="page-title"><span className="eyebrow">حساب محلي · الهيئة المصرية العامة للمساحة</span><h1>مواقيت الصلاة</h1><p>المواقيت بتتحسب على جهازك من غير الاعتماد على أي خدمة مواقيت خارجية.</p></div>
+        <div className="prayer-location">
+          <span className="location-pin">⌖</span><div><b>{activeLocation.name || settings.city?.name}</b><small>طريقة الحساب: الهيئة المصرية العامة للمساحة</small></div>
+          <button className="button button-outline" onClick={chooseCurrentLocation}>استخدم موقعي</button>
+          <select aria-label="اختيار المدينة" value={settings.city?.name || CITIES[0].name} onChange={(event) => { const city = CITIES.find((item) => item.name === event.target.value); setSettings((current) => ({ ...current, city, coordinates: null })); }}>{CITIES.map((city) => <option key={city.name}>{city.name}</option>)}</select>
+        </div>
+        <div className="prayer-list">{prayerRows.map((prayer, index) => <article key={prayer.id} className={`prayer-detail-card${nextPrayer?.id === prayer.id ? ' prayer-detail-next' : ''}`}><span className="prayer-number">0{index + 1}</span><span className="prayer-detail-name">{prayer.name}<small>{nextPrayer?.id === prayer.id ? `متبقي ${remainingCountdown()}` : 'على توقيت موقعك'}</small></span><b>{timeText(prayer.time, activeLocation.timeZone)}</b></article>)}</div>
+        <div className="notice-card"><span>◷</span><p>{native ? 'التنبيهات بتتجدول على أندرويد للأيام السبعة الجاية.' : 'الأذان في وقته بالظبط والتطبيق مقفول شغال في تطبيق الأندرويد فقط. على الموقع يشتغل والصفحة مفتوحة.'}</p></div>
+        <button className="button button-gold" onClick={() => { setPage('adhan'); setAdhanPageTab('settings'); }}>إعداد تنبيهات الصلاة</button>
+      </div>
+    );
+  }
+
+  function AdhanPage() {
+    return (
+      <div className="page">
+        <div className="page-title"><span className="eyebrow">صوت يذكّرك باللقاء</span><h1>الأذان والتنبيهات</h1><p>اختار صوتك، واضبط كل صلاة بالطريقة اللي تناسبك.</p></div>
+        {!native && <div className="notice-card web-only-notice"><span>ⓘ</span><p>الأذان في وقته بالظبط والتطبيق مقفول شغال في تطبيق الأندرويد فقط. على الموقع يشتغل والصفحة مفتوحة.</p></div>}
+        <div className="segmented"><button className={adhanPageTab === 'voices' ? 'selected' : ''} onClick={() => setAdhanPageTab('voices')}>أصوات الأذان</button><button className={adhanPageTab === 'settings' ? 'selected' : ''} onClick={() => setAdhanPageTab('settings')}>إعداد كل صلاة</button></div>
+        {adhanPageTab === 'voices' ? <>
+          <div className="voice-list">{ADHANS.map((voice, index) => <article className="voice-card" key={voice.id}>
+            <span className="voice-index">0{index + 1}</span><div className="voice-info"><b>{voice.name}</b><small>من مكتبة aladhan.com</small></div>
+            <button className="button button-outline" onClick={() => playAdhan(voice)}>▶ معاينة</button>
+            <button className={`button ${settings.defaultVoice === voice.id ? 'button-gold' : 'button-outline'}`} onClick={() => { setSetting('defaultVoice', voice.id); showNotice(`تم اختيار ${voice.name} كصوت افتراضي`); }}>اختيار</button>
+          </article>)}</div>
+          <div className="own-audio-card"><div><b>أذانك الخاص</b><small>اختار ملف صوتي من جهازك للمعاينة</small></div><label className="button button-outline">اختيار ملف<input type="file" accept="audio/*" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) { const url = URL.createObjectURL(file); setCustomAdhanUrl(url); setActiveVoice('custom'); if (audioRef.current) { audioRef.current.src = url; audioRef.current.play().then(() => setPlaying(true)).catch((error) => console.error('تعذر تشغيل الملف', error)); } } }} /></label>{customAdhanUrl && <span className="success-text">الملف جاهز للمعاينة على هذا الجهاز.</span>}</div>
+          <p className="rights-note">أصوات الأذان معروضة مع أسماء المؤذنين. حقوق الصوت لأصحابها، ونحذف أي ملف عند طلب صاحبه.</p>
+        </> : <>
+          <label className="master-toggle"><span><b>تفعيل تنبيهات الصلاة</b><small>تذكير لمواعيد الصلاة على الجهاز</small></span><input type="checkbox" checked={settings.adhanEnabled} onChange={(event) => setSetting('adhanEnabled', event.target.checked)} /></label>
+          <div className="prayer-settings-list">{PRAYERS.map((prayer) => {
+            const item = settings.prayerSettings[prayer.id] || {};
+            return <article className="prayer-setting-card" key={prayer.id}>
+              <div className="setting-card-title"><b>{prayer.name}</b><label><input type="checkbox" checked={item.enabled} onChange={(event) => updatePrayerSettings(prayer.id, { enabled: event.target.checked })} /> مفعّل</label></div>
+              <div className="setting-card-controls">
+                <label>الصوت<select value={item.voice || (prayer.id === 'fajr' ? settings.fajrVoice : settings.defaultVoice)} onChange={(event) => updatePrayerSettings(prayer.id, { voice: event.target.value })}>{ADHANS.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}</option>)}</select></label>
+                <label>تقديم/تأخير (دقيقة)<input type="number" min="-30" max="30" value={item.offset || 0} onChange={(event) => updatePrayerSettings(prayer.id, { offset: Number(event.target.value) })} /></label>
+                <label className="inline-check"><input type="checkbox" checked={item.silent || false} onChange={(event) => updatePrayerSettings(prayer.id, { silent: event.target.checked })} /> إشعار صامت</label>
+              </div>
+            </article>;
+          })}</div>
+          <div className="battery-card"><b>خلي الأذان يوصل في معاده</b><p>على أندرويد، اختار «غير مقيّد» لاستخدام البطارية للتطبيق. ده بيساعد النظام ما يوقفش التنبيهات بالخلفية.</p><button className="button button-outline" onClick={async () => {
+            const plugin = window.Capacitor?.Plugins?.AdhanSettings;
+            if (plugin?.openBatterySettings) await plugin.openBatterySettings();
+            else showNotice('افتح إعدادات التطبيق في أندرويد ← البطارية ← غير مقيّد.');
+          }}>إعدادات البطارية</button></div>
+          <button className="button button-gold" onClick={() => scheduleNotifications().catch((error) => { console.error(error); showNotice('تعذر جدولة التنبيهات.'); })}>حدّث مواعيد الأذان للأسبوع</button>
+        </>}
+      </div>
+    );
+  }
+
+  function FavoritesPage() {
+    const reciterIds = new Set(favorites.filter((item) => item.startsWith('r-')).map((item) => item.slice(2)));
+    const surahIds = favorites.filter((item) => item.startsWith('s-')).map((item) => Number(item.slice(2)));
+    const favoriteReciters = hafsReciters.filter((entry) => reciterIds.has(String(entry.id)));
+    return <div className="page"><div className="page-title"><span className="eyebrow">اختياراتك الخاصة</span><h1>المفضلة</h1><p>كل اللي حفظته في مكان واحد.</p></div>
+      {favoriteReciters.length === 0 && surahIds.length === 0 ? <div className="empty-state">لسه مفيش عناصر في المفضلة. احفظ قارئ أو سورة عشان تلاقيهم هنا.</div> : <>
+        {favoriteReciters.length > 0 && <><h2 className="minor-heading">القرّاء</h2><div className="reciter-grid">{favoriteReciters.map((reciter) => <button className="reciter-card favorite-card" key={reciter.id} onClick={() => pickReciter(reciter)}><span className="avatar">{reciter.name.charAt(0)}</span><b>{reciter.name}</b><span>▶</span></button>)}</div></>}
+        {surahIds.length > 0 && <><h2 className="minor-heading">السور</h2><div className="surah-list">{surahIds.map((id) => <article key={id} className="favorite-surah"><button onClick={() => openSurah(id)}>{SURAHS[id - 1]?.name}<span>←</span></button><button className="favorite-button favorite-on" aria-label="إزالة من المفضلة" onClick={() => toggleFavorite('s', id)}>♡</button></article>)}</div></>}
+      </>}
+    </div>;
+  }
+
+  function AboutPage() {
+    return <div className="page about-page"><div className="about-card">
+      <div className="about-logo"><Logo /></div><h1>{APP_NAME}</h1><p className="developer-line">تصميم وتطوير: {DEVELOPER_NAME}</p>
+      <div className="contact-buttons"><a className="contact-button whatsapp" href={`https://wa.me/${WHATSAPP_NUMBER}`} target="_blank" rel="noreferrer"><span>◉</span> واتساب</a><a className="contact-button telegram" href={`https://t.me/${TELEGRAM_USERNAME}`} target="_blank" rel="noreferrer"><span>➤</span> تيليجرام</a></div>
+      <div className="credits"><h2>المصادر</h2><ul><li>الصوتيات: <a href="https://mp3quran.net" target="_blank" rel="noreferrer">MP3Quran.net</a></li><li>النص القرآني: <a href="https://tanzil.net" target="_blank" rel="noreferrer">Tanzil Project</a></li><li>حساب المواقيت: Adhan library</li><li>المؤذنون: مشاري راشد العفاسي، أحمد النفيس، حافظ مصطفى أوزجان، كارل جينكينز (Mass for Peace)، منصور الزهراني.</li><li>ملفات الأذان من <a href="https://aladhan.com/download-adhans" target="_blank" rel="noreferrer">aladhan.com/download-adhans</a>.</li></ul></div>
+      <a className="download-apk" href={APK_URL} download>تحميل تطبيق أندرويد APK ↓</a>
+      <p className="rights-note">التلاوات متاحة مجانًا، والقرّاء وملفات الصوت مملوكة لأصحابها.</p>
+    </div></div>;
+  }
+
+  function SettingsPanel() {
+    if (!settingsOpen) return null;
+    return <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}><section className="settings-modal" onClick={(event) => event.stopPropagation()}>
+      <div className="modal-heading"><div><span className="eyebrow">خليها على ذوقك</span><h2>الإعدادات والمظهر</h2></div><button className="icon-button" onClick={() => setSettingsOpen(false)}>×</button></div>
+      <h3>اختار ثيمك</h3><div className="theme-grid">{THEMES.map((item) => <button key={item.id} className={`theme-preview theme-${item.id}${theme === item.id ? ' theme-active' : ''}`} onClick={() => setTheme(item.id)}><span className="theme-topline"><Logo small /><span>{item.icon}</span></span><span className="theme-card-sample"><i /><i /><i /></span><b>{item.name}</b><small>{item.hint}</small></button>)}</div>
+      <h3>الموقع</h3><div className="settings-city"><select value={settings.city?.name || CITIES[0].name} onChange={(event) => { const city = CITIES.find((item) => item.name === event.target.value); setSettings((current) => ({ ...current, city, coordinates: null })); }}>{CITIES.map((city) => <option key={city.name}>{city.name}</option>)}</select><button className="button button-outline" onClick={chooseCurrentLocation}>موقعي الحالي</button></div>
+      <div className="install-area"><button className="button button-gold" onClick={installSite}>تثبيت التطبيق / Install app</button><a className="button button-outline" href={APK_URL} download>تحميل APK للأندرويد</a></div>
+    </section></div>;
+  }
+
+  function FullPlayerPanel() {
+    if (!playerOpen) return null;
+    const title = activeVoice ? 'الأذان' : surah?.name || 'تلاوة القرآن الكريم';
+    const subtitle = activeVoice ? ADHANS.find((item) => item.id === activeVoice)?.name || 'ملفك الخاص' : selectedReciter?.name || 'القرآن الكريم';
+    return <div className="full-player-backdrop">
+      <button className="full-player-close" onClick={() => setPlayerOpen(false)} aria-label="إغلاق المشغل">⌄</button>
+      <div className="full-player-content">
+        <span className="eyebrow">مشغّل القرآن الكريم</span>
+        <div className="full-player-art"><Logo /></div>
+        <h1>{title}</h1><p>{subtitle}</p>
+        <div className="full-waveform-wrap">
+          <div className="full-waveform">{Array.from({ length: 64 }, (_, index) => <i key={index} style={{ height: `${10 + ((index * 13 + 5) % 46)}px` }} />)}</div>
+          <input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => {
+            const value = Number(event.target.value);
+            if (audioRef.current) audioRef.current.currentTime = value;
+            setCurrentTime(value);
+          }} aria-label="تقديم أو تأخير التلاوة" />
+        </div>
+        <div className="full-player-time"><span>{formatDuration(currentTime)}</span><span>{formatDuration(duration)}</span></div>
+        <div className="full-player-controls">
+          <button onClick={() => setRepeat((value) => !value)} className={repeat ? 'control-active' : ''} aria-label="تكرار السورة">↻</button>
+          <button onClick={() => changeSurah(-1)} disabled={Boolean(activeVoice)} aria-label="السورة السابقة">⏮</button>
+          <button className="full-play-button" onClick={togglePlayback} aria-label={playing ? 'إيقاف مؤقت' : 'تشغيل'}>{playing ? 'Ⅱ' : '▶'}</button>
+          <button onClick={() => changeSurah(1)} disabled={Boolean(activeVoice)} aria-label="السورة التالية">⏭</button>
+          <select value={speed} onChange={(event) => { const rate = Number(event.target.value); setSpeed(rate); if (audioRef.current) audioRef.current.playbackRate = rate; }} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select>
+        </div>
+        <label className="sleep-timer">مؤقّت النوم
+          <select value={sleepMinutes} onChange={(event) => setSleepMinutes(Number(event.target.value))}><option value="0">إيقاف</option><option value="15">١٥ دقيقة</option><option value="30">٣٠ دقيقة</option><option value="45">٤٥ دقيقة</option><option value="60">ساعة</option></select>
+        </label>
+      </div>
+    </div>;
+  }
+
+  const NAV_ITEMS = [
+    { id: 'home', title: 'الرئيسية', icon: '⌂' },
+    { id: 'reciters', title: 'القرّاء', icon: '♫' },
+    { id: 'mushaf', title: 'المصحف', icon: '۞' },
+    { id: 'prayer', title: 'الصلاة', icon: '◷' },
+    { id: 'favorites', title: 'المفضلة', icon: '♡' }
+  ];
+  const pages = { home: HomePage, reciters: RecitersPage, surahs: SurahsPage, mushaf: MushafPage, prayer: PrayerPage, adhan: AdhanPage, favorites: FavoritesPage, about: AboutPage };
+  const CurrentPage = pages[page] || HomePage;
+
+  return (
+    <div className={`app-shell theme-layout-${theme}`}>
+      <div className="ambient ambient-one" /><div className="ambient ambient-two" />
+      <Header />
+      <main className="main-content">{CurrentPage()}</main>
+      <footer className="site-footer">
+        <Logo small /><span>{APP_NAME}</span><a href="#" onClick={(event) => { event.preventDefault(); setPage('about'); }}>عن التطبيق والمصادر</a><span>تصميم وتطوير: {DEVELOPER_NAME}</span>
+      </footer>
+      <nav className="bottom-nav" aria-label="التنقل الرئيسي">{NAV_ITEMS.map((item) => <button key={item.id} className={page === item.id || (page === 'surahs' && item.id === 'reciters') || (page === 'adhan' && item.id === 'prayer') ? 'nav-active' : ''} onClick={() => setPage(item.id)}><span>{item.icon}</span><small>{item.title}</small></button>)}<button className={page === 'about' ? 'nav-active' : ''} onClick={() => setPage('about')}><span>⋯</span><small>المزيد</small></button></nav>
+      {hasAudio && <section className="mini-player"><button className="mini-cover" onClick={() => setPlayerOpen(true)}>♫</button><button className="mini-info mini-info-button" onClick={() => setPlayerOpen(true)}><b>{activeVoice ? 'الأذان' : surah?.name}</b><small>{activeVoice ? ADHANS.find((item) => item.id === activeVoice)?.name || 'ملفك الخاص' : selectedReciter?.name}</small></button><button className="mini-control" onClick={() => changeSurah(-1)} disabled={Boolean(activeVoice)}>⏮</button><button className="mini-control play-main" onClick={togglePlayback}>{playing ? 'Ⅱ' : '▶'}</button><button className="mini-control" onClick={() => changeSurah(1)} disabled={Boolean(activeVoice)}>⏭</button><button className="mini-control" onClick={() => { setRepeat((value) => !value); showNotice(repeat ? 'التكرار متوقف' : 'التكرار مفعّل'); }}>{repeat ? '🔁' : '↻'}</button><select className="speed-select" value={speed} onChange={(event) => { const rate = Number(event.target.value); setSpeed(rate); if (audioRef.current) audioRef.current.playbackRate = rate; }} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select><button className="mini-close" onClick={() => { audioRef.current?.pause(); setPlaying(false); setActiveVoice(''); setHasAudio(false); }}>×</button><div className="mini-progress"><span>{formatDuration(currentTime)}</span><input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => { const value = Number(event.target.value); if (audioRef.current) audioRef.current.currentTime = value; setCurrentTime(value); }} /><span>{formatDuration(duration)}</span><i className="waveform" aria-hidden="true">{Array.from({ length: 28 }, (_, index) => <b key={index} style={{ height: `${5 + ((index * 7) % 18)}px` }} />)}</i></div></section>}
+      <audio ref={audioRef} onTimeUpdate={() => {
+        if (!audioRef.current) return;
+        const time = audioRef.current.currentTime;
+        setCurrentTime(time);
+        if (!activeVoice && selectedReciter && Date.now() - lastAudioSaveRef.current > 3000) {
+          const position = { reciterId: selectedReciter.id, surah: selectedSurah, time, speed };
+          setAudioBookmark(position);
+          saveStored('audio-playback-position', position);
+          lastAudioSaveRef.current = Date.now();
+        }
+      }} onLoadedMetadata={() => {
+        if (!audioRef.current) return;
+        setDuration(audioRef.current.duration || 0);
+        if (pendingAudioPositionRef.current > 0) {
+          audioRef.current.currentTime = Math.min(pendingAudioPositionRef.current, Math.max(0, audioRef.current.duration - 1));
+          pendingAudioPositionRef.current = 0;
+        }
+      }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={handleAudioEnded} onError={handleAudioError} />
+      {settingsOpen && SettingsPanel()}
+      {playerOpen && FullPlayerPanel()}
+      {notice && <div className="toast" role="status">{notice}</div>}
+    </div>
+  );
+}
+
+export default App;
