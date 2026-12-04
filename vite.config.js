@@ -31,11 +31,6 @@ export default defineConfig({
             options: { cacheName: 'google-fonts', expiration: { maxEntries: 12, maxAgeSeconds: 31536000 } }
           },
           {
-            urlPattern: /^https:\/\/cdn\.mp3quran\.net\/.*/i,
-            handler: 'CacheFirst',
-            options: { cacheName: 'quran-audio', expiration: { maxEntries: 20, maxAgeSeconds: 2592000 } }
-          },
-          {
             urlPattern: /\/adhans\/.*\.mp3$/i,
             handler: 'CacheFirst',
             options: { cacheName: 'adhan-audio', expiration: { maxEntries: 7, maxAgeSeconds: 31536000 } }

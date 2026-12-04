@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CalculationMethod, Coordinates, PrayerTimes } from 'adhan';
 import { Capacitor } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
+import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Geolocation } from '@capacitor/geolocation';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Preferences } from '@capacitor/preferences';
@@ -42,6 +43,8 @@ const AZKAR_QUICK_FILTERS = [
   { id: 'quick:waking', title: 'الاستيقاظ', match: 'أذكار الاستيقاظ من النوم' }
 ];
 const TASBIH_PRESETS = ['سبحان الله', 'الحمد لله', 'الله أكبر', 'لا إله إلا الله', 'أستغفر الله', 'الصلاة على النبي'];
+const DOWNLOAD_DIRECTORY = 'quran-downloads';
+const WEB_DOWNLOAD_CACHE = 'quran-offline-audio-v1';
 const NEXT_PRAYER_NOTIFICATION_ID = 980000000;
 const PRAYER_NOTIFICATION_GROUP = 'quran-prayer-notifications';
 const CITIES = [
@@ -114,6 +117,39 @@ function localDateKey(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 ميجابايت';
+  if (bytes >= 1024 ** 3) return `${(bytes / (1024 ** 3)).toFixed(1)} جيجابايت`;
+  return `${(bytes / (1024 ** 2)).toFixed(0)} ميجابايت`;
+}
+
+function audioDownloadId(reciterId, surah) {
+  return `${reciterId}-${String(surah).padStart(3, '0')}`;
+}
+
+function audioFilePath(item, extension) {
+  return `${DOWNLOAD_DIRECTORY}/${item.id}.${extension}`;
+}
+
+function isAllowedAudioUrl(value) {
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.hostname.toLowerCase() === 'cdn.mp3quran.net';
+  } catch (error) {
+    console.error('رابط صوت غير صالح للتنزيل', error);
+    return false;
+  }
+}
+
+function arrayBufferToBase64(bytes) {
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
+  }
+  return btoa(binary);
+}
+
 function Logo({ small = false }) {
   return <span className={`brand-mark${small ? ' brand-mark-small' : ''}`} aria-hidden="true"><img src="/icons/icon.svg" alt="" /></span>;
 }
@@ -124,6 +160,11 @@ function App() {
   const [settings, setSettings] = useState(() => ({ ...DEFAULT_SETTINGS, ...readStored('quran-settings', {}) }));
   const [reciterData, setReciterData] = useState(reciterSnapshot);
   const [quran, setQuran] = useState(null);
+  const [downloadsHydrated, setDownloadsHydrated] = useState(() => !Capacitor.isNativePlatform());
+  const [downloads, setDownloads] = useState(() => {
+    const saved = readStored('quran-downloads', []);
+    return Array.isArray(saved) ? saved.map((item) => ['downloading', 'error'].includes(item.status) || (item.status === 'network-paused' && navigator.onLine) ? { ...item, status: 'queued' } : item) : [];
+  });
   const [azkarData, setAzkarData] = useState(null);
   const [azkarCategory, setAzkarCategory] = useState('quick:morning');
   const [azkarCategorySearch, setAzkarCategorySearch] = useState('');
@@ -202,6 +243,10 @@ function App() {
   const pageFlipTimerRef = useRef(null);
   const pendingSurahRef = useRef(null);
   const legacyMushafBookmarkRef = useRef(readStored('mushaf-current-page', null) === null && readStored('mushaf-page-bookmark', null) === null);
+  const downloadsRef = useRef(downloads);
+  const downloadWorkerRef = useRef(false);
+  const activeDownloadRef = useRef(null);
+  const audioObjectUrlRef = useRef(null);
   const selectedMoshaf = selectedReciter?.moshaf;
   const native = Capacitor.isNativePlatform();
 
@@ -345,6 +390,51 @@ function App() {
         showNotice('حصلت مشكلة في تحميل الأذكار. حدّث الصفحة وحاول تاني.');
       });
   }, [azkarData, page]);
+
+  useEffect(() => {
+    downloadsRef.current = downloads;
+  }, [downloads]);
+
+  useEffect(() => {
+    if (!native) return;
+    let active = true;
+    Preferences.get({ key: 'quran-downloads' })
+      .then(({ value }) => {
+        if (!active) return;
+        if (value) {
+          const saved = JSON.parse(value);
+          if (!Array.isArray(saved)) throw new Error('بيانات قائمة التنزيلات غير صالحة.');
+          updateDownloads(saved.map((item) => ['downloading', 'error'].includes(item.status) || (item.status === 'network-paused' && navigator.onLine) ? { ...item, status: 'queued' } : item));
+        }
+        setDownloadsHydrated(true);
+      })
+      .catch((error) => {
+        console.error('تعذر استعادة قائمة التنزيلات من Preferences', error);
+        showNotice('تعذر استعادة قائمة التنزيلات المحفوظة على الجهاز.');
+        setDownloadsHydrated(true);
+      });
+    return () => { active = false; };
+  }, [native]);
+
+  useEffect(() => {
+    if (downloadsHydrated && downloads.some((item) => item.status === 'queued')) processDownloadQueue();
+  }, [downloads, downloadsHydrated]);
+
+  useEffect(() => {
+    const resumeAfterNetworkRecovery = () => updateDownloads((saved) => saved.map((item) => item.status === 'network-paused' ? { ...item, status: 'queued', error: '' } : item));
+    window.addEventListener('online', resumeAfterNetworkRecovery);
+    return () => window.removeEventListener('online', resumeAfterNetworkRecovery);
+  }, []);
+
+  useEffect(() => {
+    const resumeAfterNetwork = () => updateDownloads((items) => items.map((item) => item.status === 'error' ? { ...item, status: 'queued', error: '' } : item));
+    window.addEventListener('online', resumeAfterNetwork);
+    return () => window.removeEventListener('online', resumeAfterNetwork);
+  }, []);
+
+  useEffect(() => () => {
+    if (audioObjectUrlRef.current) URL.revokeObjectURL(audioObjectUrlRef.current);
+  }, []);
 
   useEffect(() => {
     if (!pagesData || page !== 'mushaf') return;
@@ -698,6 +788,383 @@ function App() {
     return `${item.server}${String(number).padStart(3, '0')}.mp3`;
   }
 
+  function makeDownloadItem(reciter, number) {
+    const url = buildSurahUrl(reciter.moshaf, number);
+    if (!isAllowedAudioUrl(url)) {
+      throw new Error('التنزيل متاح فقط للملفات المستضافة على cdn.mp3quran.net.');
+    }
+    return {
+      id: audioDownloadId(reciter.id, number),
+      reciterId: String(reciter.id),
+      reciterName: reciter.name,
+      surah: number,
+      url,
+      status: 'queued',
+      downloadedBytes: 0,
+      totalBytes: 0,
+      progress: 0,
+      error: ''
+    };
+  }
+
+  function updateDownloads(updater) {
+    const updated = typeof updater === 'function' ? updater(downloadsRef.current) : updater;
+    downloadsRef.current = updated;
+    setDownloads(updated);
+    saveStored('quran-downloads', updated);
+  }
+
+  async function getAvailableStorageBytes() {
+    if (native) {
+      const storagePlugin = window.Capacitor?.Plugins?.AppStorage;
+      if (!storagePlugin?.getAvailableBytes) throw new Error('تعذر فحص المساحة المتاحة على الجهاز.');
+      const result = await storagePlugin.getAvailableBytes();
+      const availableBytes = Number(result.availableBytes);
+      if (!Number.isFinite(availableBytes) || availableBytes < 0) throw new Error('قيمة المساحة المتاحة غير صالحة.');
+      return availableBytes;
+    }
+    if (!navigator.storage?.estimate) throw new Error('المتصفح لا يدعم فحص مساحة التخزين.');
+    const estimate = await navigator.storage.estimate();
+    if (!Number.isFinite(estimate.quota) || !Number.isFinite(estimate.usage)) throw new Error('تعذر قراءة مساحة تخزين الموقع.');
+    return Math.max(0, estimate.quota - estimate.usage);
+  }
+
+  async function estimateDownloadBytes(items) {
+    if (!items.length) return 0;
+    const indices = [...new Set([0, Math.floor((items.length - 1) / 2), items.length - 1])];
+    const samples = await Promise.all(indices.map(async (index) => {
+      const response = await fetch(items[index].url, { method: 'HEAD' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const bytes = Number(response.headers.get('content-length'));
+      if (!Number.isFinite(bytes) || bytes <= 0) throw new Error('تعذر قراءة حجم ملف الصوت.');
+      return bytes;
+    }));
+    return Math.ceil((samples.reduce((total, bytes) => total + bytes, 0) / samples.length) * items.length);
+  }
+
+  async function requestAudioDownloads(items, label) {
+    const currentItems = downloadsRef.current;
+    const eligible = items.filter((item) => {
+      const existing = currentItems.find((saved) => saved.id === item.id);
+      return !existing || !['downloaded', 'queued', 'downloading'].includes(existing.status);
+    });
+    if (!eligible.length) {
+      showNotice('السور المطلوبة محمّلة أو موجودة بالفعل في قائمة التنزيل.');
+      return;
+    }
+    try {
+      if (!navigator.onLine) throw new Error('اتصل بالإنترنت لبدء التنزيل.');
+      const [estimatedBytes, availableBytes] = await Promise.all([
+        estimateDownloadBytes(eligible),
+        getAvailableStorageBytes()
+      ]);
+      if (availableBytes < estimatedBytes) {
+        showNotice(`المساحة غير كافية. المطلوب تقريبًا ${formatBytes(estimatedBytes)} والمتاح ${formatBytes(availableBytes)}.`);
+        return;
+      }
+      const confirmed = window.confirm(
+        `تنزيل ${eligible.length} سورة من ${label}؟\nالحجم التقديري: ${formatBytes(estimatedBytes)} (قد يختلف حسب الملفات).\nالمساحة المتاحة: ${formatBytes(availableBytes)}.\nسيتم الحفظ على هذا الجهاز فقط.`
+      );
+      if (!confirmed) return;
+      updateDownloads((saved) => {
+        const byId = new Map(saved.map((item) => [item.id, item]));
+        eligible.forEach((item) => {
+          const previous = byId.get(item.id);
+          byId.set(item.id, { ...item, ...previous, status: 'queued', error: '' });
+        });
+        return [...byId.values()];
+      });
+      showNotice('بدأ التنزيل؛ تقدر تتابع التقدم من صفحة التنزيلات.');
+      processDownloadQueue();
+    } catch (error) {
+      console.error('تعذر تقدير التنزيل أو فحص المساحة', error);
+      showNotice(`مش قادر أتحقق من الحجم أو المساحة دلوقتي. ${error.message || 'اتأكد من اتصالك وحاول تاني.'}`);
+    }
+  }
+
+  function webPartRequest(item, offset) {
+    const url = new URL(item.url);
+    url.searchParams.set('__quran_download_part', item.id);
+    url.searchParams.set('__quran_download_offset', String(offset));
+    return new Request(url.toString());
+  }
+
+  async function listWebDownloadParts(item, cache) {
+    const requests = (await cache.keys()).filter((request) => new URL(request.url).searchParams.get('__quran_download_part') === item.id);
+    const parts = await Promise.all(requests.map(async (request) => {
+      const response = await cache.match(request);
+      if (!response) return null;
+      return {
+        request,
+        offset: Number(new URL(request.url).searchParams.get('__quran_download_offset')),
+        blob: await response.blob()
+      };
+    }));
+    return parts.filter(Boolean).sort((first, second) => first.offset - second.offset);
+  }
+
+  async function removeWebDownloadParts(item, cache) {
+    const parts = await listWebDownloadParts(item, cache);
+    await Promise.all(parts.map((part) => cache.delete(part.request)));
+  }
+
+  async function listNativeDownloadFiles() {
+    try {
+      const result = await Filesystem.readdir({ path: DOWNLOAD_DIRECTORY, directory: Directory.Data });
+      return result.files;
+    } catch (error) {
+      const message = String(error?.message || error).toLowerCase();
+      if (message.includes('does not exist') || message.includes('not found') || message.includes('no such file')) return [];
+      throw error;
+    }
+  }
+
+  async function clearPartialDownload(item) {
+    if (native) {
+      const files = await listNativeDownloadFiles();
+      const partialPath = audioFilePath(item, 'part');
+      if (files.some((file) => file.name === `${item.id}.part`)) {
+        await Filesystem.deleteFile({ path: partialPath, directory: Directory.Data });
+      }
+      return;
+    }
+    const cache = await caches.open(WEB_DOWNLOAD_CACHE);
+    await removeWebDownloadParts(item, cache);
+  }
+
+  async function finalizeAudioDownload(item, totalBytes, cache) {
+    if (native) {
+      const partialPath = audioFilePath(item, 'part');
+      const finalPath = audioFilePath(item, 'mp3');
+      await Filesystem.rename({ from: partialPath, to: finalPath, directory: Directory.Data });
+      return { bytes: totalBytes, filePath: finalPath };
+    }
+    const parts = await listWebDownloadParts(item, cache);
+    const blobs = parts.map((part) => part.blob);
+    const blob = new Blob(blobs, { type: 'audio/mpeg' });
+    if (!blob.size || (totalBytes > 0 && blob.size !== totalBytes)) throw new Error('ملف الصوت لم يكتمل؛ أعد المحاولة لاستكماله.');
+    await cache.put(item.url, new Response(blob, { headers: { 'Content-Type': 'audio/mpeg' } }));
+    await removeWebDownloadParts(item, cache);
+    return { bytes: blob.size, filePath: '' };
+  }
+
+  async function downloadAudioItem(item, signal, reportProgress) {
+    if (!isAllowedAudioUrl(item.url)) throw new Error('رابط التنزيل غير مسموح.');
+    let cache = null;
+    let offset = 0;
+    let totalBytes = Number(item.totalBytes) || 0;
+    let hasNativePartial = false;
+    let nativeFiles = [];
+    if (native) {
+      nativeFiles = await listNativeDownloadFiles();
+      const finalFile = nativeFiles.find((file) => file.name === `${item.id}.mp3`);
+      if (finalFile) return { bytes: finalFile.size, totalBytes: finalFile.size, filePath: audioFilePath(item, 'mp3') };
+      const partialFile = nativeFiles.find((file) => file.name === `${item.id}.part`);
+      offset = partialFile?.size || 0;
+      hasNativePartial = Boolean(partialFile);
+    } else {
+      if (!('caches' in window)) throw new Error('التخزين دون إنترنت غير متاح في هذا المتصفح.');
+      cache = await caches.open(WEB_DOWNLOAD_CACHE);
+      const existing = await cache.match(item.url);
+      if (existing) {
+        const blob = await existing.blob();
+        return { bytes: blob.size, totalBytes: blob.size, filePath: '' };
+      }
+      let parts = await listWebDownloadParts(item, cache);
+      let expectedOffset = 0;
+      for (const part of parts) {
+        if (part.offset !== expectedOffset) {
+          await removeWebDownloadParts(item, cache);
+          parts = [];
+          expectedOffset = 0;
+          break;
+        }
+        expectedOffset += part.blob.size;
+      }
+      offset = expectedOffset;
+    }
+
+    let response = await fetch(item.url, {
+      signal,
+      headers: offset > 0 ? { Range: `bytes=${offset}-` } : undefined
+    });
+    if (response.status === 416) {
+      const range = response.headers.get('content-range') || '';
+      const remoteSize = Number(range.match(/\/(\d+)$/)?.[1]) || totalBytes;
+      if (offset > 0 && remoteSize === offset) return { ...(await finalizeAudioDownload(item, remoteSize, cache)), totalBytes: remoteSize };
+      await clearPartialDownload(item);
+      offset = 0;
+      hasNativePartial = false;
+      response = await fetch(item.url, { signal });
+    } else if (offset > 0 && response.status !== 206) {
+      await clearPartialDownload(item);
+      offset = 0;
+      hasNativePartial = false;
+    }
+    if (!response.ok && response.status !== 206) throw new Error(`HTTP ${response.status}`);
+    const contentRange = response.headers.get('content-range') || '';
+    const rangeTotal = Number(contentRange.match(/\/(\d+)$/)?.[1]);
+    const responseLength = Number(response.headers.get('content-length'));
+    totalBytes = rangeTotal || (responseLength > 0 ? responseLength + offset : totalBytes);
+    let committedBytes = offset;
+    let pendingBytes = 0;
+    let pendingChunks = [];
+    let lastProgressUpdate = 0;
+    const commitChunk = async (chunk) => {
+      if (!chunk.byteLength) return;
+      if (native) {
+        const data = arrayBufferToBase64(chunk);
+        const path = audioFilePath(item, 'part');
+        if (hasNativePartial) await Filesystem.appendFile({ path, data, directory: Directory.Data });
+        else {
+          await Filesystem.writeFile({ path, data, directory: Directory.Data, recursive: true });
+          hasNativePartial = true;
+        }
+      } else {
+        await cache.put(webPartRequest(item, committedBytes), new Response(chunk, { headers: { 'Content-Type': 'audio/mpeg' } }));
+      }
+      committedBytes += chunk.byteLength;
+    };
+    const flushPending = async () => {
+      if (!pendingBytes) return;
+      const merged = new Uint8Array(pendingBytes);
+      let cursor = 0;
+      pendingChunks.forEach((chunk) => { merged.set(chunk, cursor); cursor += chunk.byteLength; });
+      pendingChunks = [];
+      pendingBytes = 0;
+      await commitChunk(merged);
+    };
+    const reader = response.body?.getReader();
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        pendingChunks.push(value);
+        pendingBytes += value.byteLength;
+        if (pendingBytes >= 1024 * 1024) await flushPending();
+        if (Date.now() - lastProgressUpdate > 500) {
+          reportProgress(committedBytes + pendingBytes, totalBytes);
+          lastProgressUpdate = Date.now();
+        }
+      }
+      await flushPending();
+    } else {
+      const buffer = new Uint8Array(await response.arrayBuffer());
+      for (let cursor = 0; cursor < buffer.length; cursor += 1024 * 1024) {
+        await commitChunk(buffer.subarray(cursor, Math.min(cursor + 1024 * 1024, buffer.length)));
+        reportProgress(committedBytes, totalBytes);
+      }
+    }
+    if (!committedBytes) throw new Error('ملف الصوت فارغ.');
+    const result = await finalizeAudioDownload(item, totalBytes || committedBytes, cache);
+    return { ...result, bytes: result.bytes || committedBytes, totalBytes: totalBytes || committedBytes };
+  }
+
+  async function processDownloadQueue() {
+    if (downloadWorkerRef.current) return;
+    downloadWorkerRef.current = true;
+    try {
+      while (true) {
+        const item = downloadsRef.current.find((entry) => entry.status === 'queued');
+        if (!item) break;
+        const controller = new AbortController();
+        activeDownloadRef.current = { id: item.id, controller };
+        updateDownloads((saved) => saved.map((entry) => entry.id === item.id ? { ...entry, status: 'downloading', error: '' } : entry));
+        let lastSavedProgress = 0;
+        try {
+          const result = await downloadAudioItem(item, controller.signal, (bytes, total) => {
+            if (Date.now() - lastSavedProgress < 700 && bytes < total) return;
+            lastSavedProgress = Date.now();
+            updateDownloads((saved) => saved.map((entry) => entry.id === item.id ? {
+              ...entry,
+              downloadedBytes: bytes,
+              totalBytes: total || entry.totalBytes,
+              progress: total ? Math.min(100, Math.floor((bytes / total) * 100)) : 0
+            } : entry));
+          });
+          updateDownloads((saved) => saved.map((entry) => entry.id === item.id ? {
+            ...entry,
+            status: 'downloaded',
+            downloadedBytes: result.bytes,
+            totalBytes: result.totalBytes,
+            progress: 100,
+            filePath: result.filePath,
+            error: ''
+          } : entry));
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            console.error(`تعذر تنزيل سورة ${item.surah}`, error);
+            const networkLost = !navigator.onLine || error instanceof TypeError;
+            updateDownloads((saved) => saved.map((entry) => entry.id === item.id ? {
+              ...entry,
+              status: networkLost ? 'network-paused' : 'error',
+              error: networkLost ? 'انقطع الاتصال؛ سيُستأنف التنزيل تلقائيًا عند عودته.' : 'فشل التنزيل؛ سيُحتفظ بالجزء الذي تم تنزيله.'
+            } : entry));
+            showNotice(networkLost ? `انقطع الاتصال أثناء تنزيل سورة ${item.surah}؛ سيُستأنف تلقائيًا عند عودته.` : `تعذر تنزيل سورة ${item.surah}. راجع اتصال الإنترنت أو اضغط استئناف.`);
+          } else {
+            updateDownloads((saved) => saved.map((entry) => entry.id === item.id ? { ...entry, status: 'paused', error: '' } : entry));
+          }
+        } finally {
+          activeDownloadRef.current = null;
+        }
+      }
+    } finally {
+      downloadWorkerRef.current = false;
+      if (downloadsRef.current.some((item) => item.status === 'queued')) window.setTimeout(() => processDownloadQueue(), 0);
+    }
+  }
+
+  function pauseAudioDownload(id) {
+    const active = activeDownloadRef.current;
+    if (active?.id === id) active.controller.abort();
+    else updateDownloads((saved) => saved.map((item) => item.id === id && ['queued', 'network-paused'].includes(item.status) ? { ...item, status: 'paused' } : item));
+  }
+
+  function resumeAudioDownload(id) {
+    updateDownloads((saved) => saved.map((item) => item.id === id && ['paused', 'error', 'network-paused'].includes(item.status) ? { ...item, status: 'queued', error: '' } : item));
+    processDownloadQueue();
+  }
+
+  async function removeAudioDownload(id) {
+    const item = downloadsRef.current.find((entry) => entry.id === id);
+    if (!item) return;
+    if (activeDownloadRef.current?.id === id) activeDownloadRef.current.controller.abort();
+    try {
+      await clearPartialDownload(item);
+      if (native) {
+        const files = await listNativeDownloadFiles();
+        if (files.some((file) => file.name === `${item.id}.mp3`)) await Filesystem.deleteFile({ path: audioFilePath(item, 'mp3'), directory: Directory.Data });
+      } else {
+        const cache = await caches.open(WEB_DOWNLOAD_CACHE);
+        await cache.delete(item.url);
+      }
+      updateDownloads((saved) => saved.filter((entry) => entry.id !== id));
+    } catch (error) {
+      console.error('تعذر حذف ملف التلاوة', error);
+      showNotice('تعذر حذف الملف من مساحة التخزين.');
+    }
+  }
+
+  async function resolveDownloadedAudio(item) {
+    if (native) {
+      const result = await Filesystem.getUri({ path: item.filePath || audioFilePath(item, 'mp3'), directory: Directory.Data });
+      return Capacitor.convertFileSrc(result.uri);
+    }
+    const cache = await caches.open(WEB_DOWNLOAD_CACHE);
+    const response = await cache.match(item.url);
+    if (!response) throw new Error('الملف المحمّل غير موجود في ذاكرة الموقع.');
+    const objectUrl = URL.createObjectURL(await response.blob());
+    if (audioObjectUrlRef.current) URL.revokeObjectURL(audioObjectUrlRef.current);
+    audioObjectUrlRef.current = objectUrl;
+    return objectUrl;
+  }
+
+  function releaseAudioObjectUrl() {
+    if (!audioObjectUrlRef.current) return;
+    URL.revokeObjectURL(audioObjectUrlRef.current);
+    audioObjectUrlRef.current = null;
+  }
+
   async function playSurah(number, reciter = selectedReciter, queue = null) {
     const item = reciter?.moshaf;
     if (!item) {
@@ -707,6 +1174,9 @@ function App() {
     try {
       const list = queue || String(item.surah_list).split(',').map(Number);
       const url = buildSurahUrl(item, number);
+      const localDownload = downloadsRef.current.find((entry) => entry.id === audioDownloadId(reciter.id, number) && entry.status === 'downloaded');
+      const playbackUrl = localDownload ? await resolveDownloadedAudio(localDownload) : url;
+      if (!localDownload) releaseAudioObjectUrl();
       setSelectedReciter(reciter);
       setSelectedSurah(number);
       setSurahQueue(list);
@@ -716,7 +1186,7 @@ function App() {
       setCurrentTime(0);
       if (audioRef.current) {
         setHasAudio(true);
-        audioRef.current.src = url;
+        audioRef.current.src = playbackUrl;
         audioRef.current.playbackRate = speed;
         await audioRef.current.play();
         setPlaying(true);
@@ -729,6 +1199,7 @@ function App() {
 
   async function playAdhan(voice) {
     try {
+      releaseAudioObjectUrl();
       setActiveVoice(voice.id);
       setPlaying(false);
       if (audioRef.current) {
@@ -1083,11 +1554,20 @@ function App() {
 
   function SurahsPage() {
     const available = String(selectedMoshaf?.surah_list || '').split(',').map(Number);
+    const downloadSourceAllowed = Boolean(selectedMoshaf?.server && isAllowedAudioUrl(selectedMoshaf.server));
+    const downloadedForReciter = downloads.filter((item) => String(item.reciterId) === String(selectedReciter?.id) && item.status === 'downloaded').length;
     return (
       <div className="page">
         <div className="page-title"><span className="eyebrow">المصحف الصوتي</span><h1>السور</h1><p>{selectedReciter ? `تلاوة القارئ ${selectedReciter.name}` : 'اختار قارئًا عشان تسمع السور بصوته.'}</p></div>
         {!selectedReciter && <button className="button button-gold" onClick={() => setPage('reciters')}>اختيار قارئ</button>}
         {selectedReciter && <div className="selected-reciter"><span className="avatar">{selectedReciter.name.charAt(0)}</span><div><b>{selectedReciter.name}</b><small>{selectedMoshaf?.name} · {available.length} سورة</small></div><button className="text-button" onClick={() => setPage('reciters')}>تغيير</button></div>}
+        {selectedReciter && <section className="download-reciter-card">
+          <div><b>استمع بدون إنترنت</b><small>{downloadedForReciter} من {available.length} سورة محفوظة · الحجم تقديري من عينات الملفات.</small></div>
+          <button className="button button-gold" disabled={!downloadSourceAllowed} onClick={() => requestAudioDownloads(available.map((number) => makeDownloadItem(selectedReciter, number)), selectedReciter.name)}>تحميل كل السور</button>
+          <p>المصحف الكامل قد يحتاج مساحة كبيرة، وربما يصل إلى عدة جيجابايت. تأكد من المساحة والإنترنت قبل البدء.</p>
+          {!downloadSourceAllowed && <small className="download-error">التنزيل متاح فقط عندما يكون خادم المصحف cdn.mp3quran.net.</small>}
+          <button className="text-button" onClick={() => setPage('downloads')}>فتح التنزيلات ←</button>
+        </section>}
         <div className="surah-list">
           {SURAHS.filter((item) => !selectedReciter || available.includes(item.number)).map((item) => (
             <article key={item.number} className={`surah-row${selectedSurah === item.number ? ' surah-current' : ''}`}>
@@ -1096,6 +1576,18 @@ function App() {
               </button>
               <button className={`favorite-button${isFavorite('s', item.number) ? ' favorite-on' : ''}`} onClick={() => toggleFavorite('s', item.number)} aria-label="إضافة للمفضلة">♡</button>
               {selectedReciter && <button className="play-small" onClick={() => playSurah(item.number)}>▶</button>}
+              {selectedReciter && (() => {
+                const saved = downloads.find((entry) => entry.id === audioDownloadId(selectedReciter.id, item.number));
+                const canDownload = downloadSourceAllowed && !['downloaded', 'queued', 'downloading'].includes(saved?.status);
+                return saved?.status === 'downloaded'
+                  ? <span className="downloaded-badge" title="متاحة دون إنترنت">✓</span>
+                  : <button className="download-surah-button" disabled={!canDownload} onClick={() => {
+                    if (saved && ['paused', 'error', 'network-paused'].includes(saved.status)) resumeAudioDownload(saved.id);
+                    else requestAudioDownloads([makeDownloadItem(selectedReciter, item.number)], selectedReciter.name);
+                  }} aria-label={saved?.status === 'downloading' ? 'قيد التنزيل' : saved?.status === 'queued' ? 'في قائمة التنزيل' : 'تنزيل السورة'}>
+                    {saved?.status === 'downloading' ? `${saved.progress || 0}%` : saved?.status === 'queued' ? '…' : ['paused', 'error', 'network-paused'].includes(saved?.status) ? '↻' : '↓'}
+                  </button>;
+              })()}
             </article>
           ))}
         </div>
@@ -1397,10 +1889,43 @@ function App() {
     return <div className="page more-page">
       <div className="page-title"><span className="eyebrow">أدواتك اليومية</span><h1>المزيد</h1><p>مساحة الأذكار والسبحة ومعلومات التطبيق.</p></div>
       <div className="feature-grid more-grid">
+        <button className="feature-card feature-reciter" onClick={() => setPage('downloads')}><span className="feature-icon">↓</span><span className="feature-title">التنزيلات</span><small>{downloads.filter((item) => item.status === 'downloaded').length} سورة متاحة دون إنترنت</small><span className="feature-arrow">←</span></button>
         <button className="feature-card feature-mushaf" onClick={() => setPage('azkar')}><span className="feature-icon">◉</span><span className="feature-title">الأذكار</span><small>حصن المسلم · تعمل بدون إنترنت</small><span className="feature-arrow">←</span></button>
         <button className="feature-card feature-prayer" onClick={() => setPage('tasbih')}><span className="feature-icon">✿</span><span className="feature-title">السبحة</span><small>عداد الذكر مع حفظ الإحصائيات</small><span className="feature-arrow">←</span></button>
         <button className="feature-card feature-reciter" onClick={() => setPage('about')}><span className="feature-icon">ⓘ</span><span className="feature-title">عن التطبيق والمصادر</span><small>المطوّر وحقوق المحتوى</small><span className="feature-arrow">←</span></button>
       </div>
+    </div>;
+  }
+
+  function DownloadsPage() {
+    const savedItems = downloads.filter((item) => item.status === 'downloaded');
+    const usedBytes = savedItems.reduce((sum, item) => sum + (Number(item.downloadedBytes) || Number(item.totalBytes) || 0), 0);
+    const queuedCount = downloads.filter((item) => ['queued', 'downloading', 'paused', 'error', 'network-paused'].includes(item.status)).length;
+    const statusLabels = { queued: 'في قائمة الانتظار', downloading: 'جارٍ التنزيل', paused: 'متوقف مؤقتًا', error: 'تعذر التنزيل', 'network-paused': 'بانتظار عودة الاتصال', downloaded: 'محفوظ دون إنترنت' };
+    return <div className="page downloads-page">
+      <div className="page-title"><span className="eyebrow">ملفات محلية على جهازك</span><h1>التنزيلات</h1><p>الملفات من cdn.mp3quran.net فقط. يمكن استئناف التنزيلات بعد انقطاع الاتصال.</p></div>
+      <div className="download-summary">
+        <article><small>السور المحفوظة</small><b>{savedItems.length}</b></article>
+        <article><small>المساحة المستخدمة</small><b>{formatBytes(usedBytes)}</b></article>
+        <article><small>في قائمة التنزيل</small><b>{queuedCount}</b></article>
+      </div>
+      {downloads.some((item) => ['paused', 'error'].includes(item.status)) && <button className="button button-outline" onClick={() => updateDownloads((items) => items.map((item) => ['paused', 'error'].includes(item.status) ? { ...item, status: 'queued', error: '' } : item))}>استئناف التنزيلات المتوقفة</button>}
+      {downloads.length === 0 ? <div className="empty-state">مفيش تنزيلات لسه. اختار قارئًا وافتح صفحة السور لتنزيل سورة أو المصحف كاملًا.</div> : <div className="downloads-list">
+        {downloads.map((item) => {
+          const progress = Math.max(0, Math.min(100, Number(item.progress) || 0));
+          const status = statusLabels[item.status] || 'جاهز';
+          return <article className={`download-item download-${item.status}`} key={item.id}>
+            <div className="download-item-heading"><span className="surah-number">{String(item.surah).padStart(3, '0')}</span><div><b>{SURAHS[item.surah - 1]?.name || `سورة ${item.surah}`}</b><small>{item.reciterName} · {status}</small></div><b className="download-percent">{item.status === 'downloaded' ? '✓' : `${progress}%`}</b></div>
+            <div className="download-progress"><i style={{ width: `${progress}%` }} /></div>
+            {item.error && <small className="download-error">{item.error}</small>}
+            <div className="download-item-actions">
+              {['queued', 'downloading'].includes(item.status) && <button className="button button-outline" onClick={() => pauseAudioDownload(item.id)}>إيقاف مؤقت</button>}
+              {['paused', 'error', 'network-paused'].includes(item.status) && <button className="button button-gold" onClick={() => resumeAudioDownload(item.id)}>استئناف</button>}
+              <button className="text-button" onClick={() => removeAudioDownload(item.id)}>{item.status === 'downloaded' ? 'حذف الملف' : 'إلغاء التنزيل'}</button>
+            </div>
+          </article>;
+        })}
+      </div>}
     </div>;
   }
 
@@ -1464,7 +1989,7 @@ function App() {
     { id: 'prayer', title: 'الصلاة', icon: '◷' },
     { id: 'favorites', title: 'المفضلة', icon: '♡' }
   ];
-  const pages = { home: HomePage, reciters: RecitersPage, surahs: SurahsPage, mushaf: MushafPage, prayer: PrayerPage, adhan: AdhanPage, favorites: FavoritesPage, azkar: AzkarPage, tasbih: TasbihPage, more: MorePage, about: AboutPage };
+  const pages = { home: HomePage, reciters: RecitersPage, surahs: SurahsPage, mushaf: MushafPage, prayer: PrayerPage, adhan: AdhanPage, favorites: FavoritesPage, downloads: DownloadsPage, azkar: AzkarPage, tasbih: TasbihPage, more: MorePage, about: AboutPage };
   const CurrentPage = pages[page] || HomePage;
 
   return (
@@ -1475,7 +2000,7 @@ function App() {
       <footer className="site-footer">
         <Logo small /><span>{APP_NAME}</span><a href="#" onClick={(event) => { event.preventDefault(); setPage('about'); }}>عن التطبيق والمصادر</a><span>تصميم وتطوير: {DEVELOPER_NAME}</span>
       </footer>
-      <nav className="bottom-nav" aria-label="التنقل الرئيسي">{NAV_ITEMS.map((item) => <button key={item.id} className={page === item.id || (page === 'surahs' && item.id === 'reciters') || (page === 'adhan' && item.id === 'prayer') ? 'nav-active' : ''} onClick={() => setPage(item.id)}><span>{item.icon}</span><small>{item.title}</small></button>)}<button className={['about', 'more', 'azkar', 'tasbih'].includes(page) ? 'nav-active' : ''} onClick={() => setPage('more')}><span>⋯</span><small>المزيد</small></button></nav>
+      <nav className="bottom-nav" aria-label="التنقل الرئيسي">{NAV_ITEMS.map((item) => <button key={item.id} className={page === item.id || (page === 'surahs' && item.id === 'reciters') || (page === 'adhan' && item.id === 'prayer') ? 'nav-active' : ''} onClick={() => setPage(item.id)}><span>{item.icon}</span><small>{item.title}</small></button>)}<button className={['about', 'more', 'azkar', 'tasbih', 'downloads'].includes(page) ? 'nav-active' : ''} onClick={() => setPage('more')}><span>⋯</span><small>المزيد</small></button></nav>
       {hasAudio && <section className="mini-player"><button className="mini-cover" onClick={() => setPlayerOpen(true)}>♫</button><button className="mini-info mini-info-button" onClick={() => setPlayerOpen(true)}><b>{activeVoice ? 'الأذان' : surah?.name}</b><small>{activeVoice ? ADHANS.find((item) => item.id === activeVoice)?.name || 'ملفك الخاص' : selectedReciter?.name}</small></button><button className="mini-control" onClick={() => changeSurah(-1)} disabled={Boolean(activeVoice)}>⏮</button><button className="mini-control play-main" onClick={togglePlayback}>{playing ? 'Ⅱ' : '▶'}</button><button className="mini-control" onClick={() => changeSurah(1)} disabled={Boolean(activeVoice)}>⏭</button><button className="mini-control" onClick={() => { setRepeat((value) => !value); showNotice(repeat ? 'التكرار متوقف' : 'التكرار مفعّل'); }}>{repeat ? '🔁' : '↻'}</button><select className="speed-select" value={speed} onChange={(event) => { const rate = Number(event.target.value); setSpeed(rate); if (audioRef.current) audioRef.current.playbackRate = rate; }} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select><button className="mini-close" onClick={() => { audioRef.current?.pause(); setPlaying(false); setActiveVoice(''); setHasAudio(false); }}>×</button><div className="mini-progress"><span>{formatDuration(currentTime)}</span><input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => { const value = Number(event.target.value); if (audioRef.current) audioRef.current.currentTime = value; setCurrentTime(value); }} /><span>{formatDuration(duration)}</span><i className="waveform" aria-hidden="true">{Array.from({ length: 28 }, (_, index) => <b key={index} style={{ height: `${5 + ((index * 7) % 18)}px` }} />)}</i></div></section>}
       <audio ref={audioRef} onTimeUpdate={() => {
         if (!audioRef.current) return;

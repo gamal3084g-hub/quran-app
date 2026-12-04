@@ -7,6 +7,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AdhanSettingsPlugin.class);
+        registerPlugin(AppStoragePlugin.class);
         super.onCreate(savedInstanceState);
     }
 }
