@@ -1,5 +1,10 @@
 apply plugin: 'com.android.application'
 
+def versionCodeProperty = project.findProperty('VERSION_CODE')
+def appVersionCode = versionCodeProperty == null ? 1 : versionCodeProperty.toString().toInteger()
+def versionNameProperty = project.findProperty('VERSION_NAME')
+def appVersionName = versionNameProperty == null ? "1.0" : versionNameProperty.toString()
+
 android {
     namespace "com.gamal.quranapp"
     compileSdk rootProject.ext.compileSdkVersion
@@ -7,8 +12,8 @@ android {
         applicationId "com.gamal.quranapp"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode (project.findProperty('VERSION_CODE') ?: '1').toInteger()
-        versionName (project.findProperty('VERSION_NAME') ?: "1.0")
+        versionCode appVersionCode
+        versionName appVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

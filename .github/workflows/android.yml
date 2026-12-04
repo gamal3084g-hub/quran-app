@@ -42,8 +42,18 @@ jobs:
           VERSION_CODE: ${{ github.run_number }}
           VERSION_NAME: 1.0.${{ github.run_number }}
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug -PVERSION_CODE="$VERSION_CODE" -PVERSION_NAME="$VERSION_NAME"
+          ./gradlew assembleDebug -PVERSION_CODE="$VERSION_CODE" -PVERSION_NAME="$VERSION_NAME" --stacktrace |& tee build.log
+      - name: Show Gradle failure details
+        if: failure()
+        working-directory: android
+        run: |
+          if [ -f build.log ]; then
+            tail -n 80 build.log
+          else
+            echo "Gradle build log was not created."
+          fi
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
