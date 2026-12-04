@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CalculationMethod, Coordinates, Madhab, PrayerTimes, Qibla } from 'adhan';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
+import { registerSW } from 'virtual:pwa-register';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Geolocation } from '@capacitor/geolocation';
 import { LocalNotifications } from '@capacitor/local-notifications';
@@ -87,6 +88,7 @@ const TASBIH_PRESETS = ['سبحان الله', 'الحمد لله', 'الله أ
 const DOWNLOAD_DIRECTORY = 'quran-downloads';
 const WEB_DOWNLOAD_CACHE = 'quran-offline-audio-v1';
 const MediaPlayer = registerPlugin('MediaPlayer');
+const ApkInstaller = registerPlugin('ApkInstaller');
 const NEXT_PRAYER_NOTIFICATION_ID = 980000000;
 const PRAYER_NOTIFICATION_GROUP = 'quran-prayer-notifications';
 const CITIES = [
@@ -278,6 +280,12 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [adhanPageTab, setAdhanPageTab] = useState('voices');
   const [notice, setNotice] = useState('');
+  const [availableApkUpdate, setAvailableApkUpdate] = useState(null);
+  const [apkUpdateDownloading, setApkUpdateDownloading] = useState(false);
+  const [apkUpdateProgress, setApkUpdateProgress] = useState(0);
+  const [apkUpdateDownloadedTag, setApkUpdateDownloadedTag] = useState('');
+  const [apkInstallPermissionRequired, setApkInstallPermissionRequired] = useState(false);
+  const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState(false);
   const [activeVoice, setActiveVoice] = useState('');
   const [playing, setPlaying] = useState(false);
   const [hasAudio, setHasAudio] = useState(false);
@@ -300,6 +308,7 @@ function App() {
   const [batteryUnrestricted, setBatteryUnrestricted] = useState(null);
   const [permissionIntroOpen, setPermissionIntroOpen] = useState(false);
   const [surahQueue, setSurahQueue] = useState([]);
+  const updateServiceWorkerRef = useRef(null);
   const audioRef = useRef(null);
   const fallbackAudioRef = useRef(false);
   const pendingAudioPositionRef = useRef(0);
@@ -323,6 +332,7 @@ function App() {
   repeatRef.current = repeat;
   const selectedMoshaf = selectedReciter?.moshaf;
   const native = Capacitor.isNativePlatform();
+  const androidNative = Capacitor.getPlatform() === 'android';
 
   const hafsReciters = useMemo(() => chooseReciters(reciterData, (missing) => {
     if (import.meta.env.DEV) console.warn('Priority reciters not found with a complete Hafs mushaf:', missing);
@@ -397,6 +407,78 @@ function App() {
       displayMode.removeEventListener?.('change', onDisplayModeChange);
     };
   }, []);
+
+  useEffect(() => {
+    if (native) return undefined;
+    updateServiceWorkerRef.current = registerSW({
+      onNeedRefresh: () => setPwaUpdateAvailable(true)
+    });
+    return () => { updateServiceWorkerRef.current = null; };
+  }, [native]);
+
+  useEffect(() => {
+    if (!androidNative) return undefined;
+    let active = true;
+    let checking = false;
+    let appStateListener;
+    const checkForApkUpdate = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const appInfo = await CapacitorApp.getInfo();
+        const installedVersion = Number(appInfo.build);
+        const response = await fetch('https://api.github.com/repos/gamal3084g-hub/quran-app/releases/latest', {
+          headers: { Accept: 'application/vnd.github+json' },
+          cache: 'no-store'
+        });
+        if (!response.ok) throw new Error(`GitHub Releases HTTP ${response.status}`);
+        const release = await response.json();
+        const versionMatch = /^v(\d+)$/.exec(String(release.tag_name || ''));
+        const latestVersion = versionMatch ? Number(versionMatch[1]) : NaN;
+        if (!Number.isSafeInteger(installedVersion) || !Number.isSafeInteger(latestVersion)) {
+          throw new Error('إصدار التطبيق أو الإصدار المنشور غير صالح.');
+        }
+        if (!active) return;
+        if (latestVersion <= installedVersion) {
+          setAvailableApkUpdate(null);
+          return;
+        }
+        const apk = release.assets?.find((asset) => asset.name === 'app-debug.apk');
+        if (!apk?.browser_download_url) throw new Error('ملف APK غير موجود في أحدث إصدار.');
+        setAvailableApkUpdate({
+          tag: release.tag_name,
+          versionCode: latestVersion,
+          versionName: `1.0.${latestVersion}`,
+          url: apk.browser_download_url
+        });
+      } catch (error) {
+        if (active && navigator.onLine) console.warn('تعذر التحقق من تحديث Android', error);
+      } finally {
+        checking = false;
+      }
+    };
+    checkForApkUpdate();
+    CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) checkForApkUpdate();
+    }).then((listener) => {
+      if (active) appStateListener = listener;
+      else listener.remove();
+    }).catch((error) => console.error('تعذر متابعة عودة التطبيق للتحقق من التحديث', error));
+    return () => {
+      active = false;
+      appStateListener?.remove();
+    };
+  }, [androidNative]);
+
+  useEffect(() => {
+    if (!androidNative) return undefined;
+    let progressListener;
+    ApkInstaller.addListener('downloadProgress', ({ percent }) => {
+      setApkUpdateProgress(Math.max(0, Math.min(100, Number(percent) || 0)));
+    }).then((listener) => { progressListener = listener; })
+      .catch((error) => console.error('تعذر متابعة تقدم تنزيل تحديث التطبيق', error));
+    return () => { progressListener?.remove(); };
+  }, [androidNative]);
 
   useEffect(() => {
     const stored = localStorage.getItem('mp3quran-reciter-cache');
@@ -1694,6 +1776,29 @@ function App() {
     }
   }
 
+  async function installAvailableApkUpdate() {
+    if (!availableApkUpdate || apkUpdateDownloading) return;
+    setApkUpdateDownloading(true);
+    setApkUpdateProgress(0);
+    setApkInstallPermissionRequired(false);
+    try {
+      if (apkUpdateDownloadedTag !== availableApkUpdate.tag) {
+        await ApkInstaller.downloadApk({ url: availableApkUpdate.url });
+        setApkUpdateDownloadedTag(availableApkUpdate.tag);
+      }
+      const result = await ApkInstaller.installDownloadedApk();
+      if (result.permissionRequired) {
+        setApkInstallPermissionRequired(true);
+        showNotice('فعّل «السماح بتثبيت تطبيقات غير معروفة» للتطبيق من الشاشة التي فتحت، ثم ارجع واضغط تثبيت التحديث مرة تانية.');
+      }
+    } catch (error) {
+      console.error('تعذر تنزيل أو بدء تثبيت تحديث Android', error);
+      showNotice(error.message || 'تعذر تنزيل التحديث. اتأكد من اتصال الإنترنت وحاول تاني.');
+    } finally {
+      setApkUpdateDownloading(false);
+    }
+  }
+
   async function scheduleTestAdhan() {
     if (!native) {
       showNotice('تنبيه الأذان في الخلفية متاح في تطبيق Android فقط.');
@@ -2532,6 +2637,23 @@ function App() {
     <div className={`app-shell theme-layout-${theme}`}>
       <div className="ambient ambient-one" /><div className="ambient ambient-two" />
       <Header />
+      {androidNative && availableApkUpdate && <section className="apk-update-banner" dir="rtl" aria-live="polite">
+        <div className="apk-update-copy">
+          <span className="eyebrow">تحديث جديد متاح</span>
+          <h2>القرآن الكريم — إصدار {availableApkUpdate.versionName}</h2>
+          {apkInstallPermissionRequired && <p>فعّل السماح بتثبيت التطبيقات من هذا المصدر في إعدادات Android، ثم ارجع واضغط التثبيت مرة أخرى.</p>}
+        </div>
+        <button className="button button-gold" onClick={installAvailableApkUpdate} disabled={apkUpdateDownloading}>
+          {apkUpdateDownloading ? 'جارٍ تنزيل التحديث…' : apkInstallPermissionRequired || apkUpdateDownloadedTag === availableApkUpdate.tag ? 'متابعة التثبيت' : 'تثبيت التحديث'}
+        </button>
+        {apkUpdateDownloading && <div className="apk-update-progress" role="progressbar" aria-valuenow={apkUpdateProgress} aria-valuemin="0" aria-valuemax="100">
+          <span style={{ width: `${apkUpdateProgress}%` }} />
+          <small>{apkUpdateProgress}%</small>
+        </div>}
+      </section>}
+      {!native && pwaUpdateAvailable && <button className="pwa-update-banner" onClick={() => updateServiceWorkerRef.current?.(true)}>
+        ↻ تحديث جديد، اضغط للتحديث
+      </button>}
       <main className="main-content"><div key={page} className="page-transition-shell">{CurrentPage()}</div></main>
       <footer className="site-footer">
         <Logo small /><span>{APP_NAME}</span><a href="#" onClick={(event) => { event.preventDefault(); setPage('about'); }}>عن التطبيق والمصادر</a><span>تصميم وتطوير: {DEVELOPER_NAME}</span>

@@ -83,6 +83,13 @@ html[data-theme="sunset"] {
 .icon-button { width: 42px; height: 42px; border-radius: 50%; border: 1px solid var(--line); color: var(--text); background: var(--surface-soft); font-size: 20px; }
 .install-small { padding: 9px 15px; border-radius: 12px; border: 1px solid var(--accent); color: var(--accent); background: transparent; font-size: 12px; }
 .main-content { width: min(1120px, 90vw); position: relative; z-index: 1; margin: 42px auto 70px; }
+.apk-update-banner { width: min(1120px, 90vw); margin: 18px auto 0; padding: 18px; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 14px; border: 1px solid var(--accent); border-radius: var(--card-radius); background: var(--surface-raised); box-shadow: var(--shadow); animation: card-enter .35s ease both; }
+.apk-update-copy h2 { margin: 4px 0 0; font-size: 17px; }
+.apk-update-copy p { margin: 8px 0 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.apk-update-progress { grid-column: 1 / -1; height: 9px; position: relative; overflow: hidden; border-radius: 99px; background: var(--surface-soft); }
+.apk-update-progress span { height: 100%; display: block; border-radius: inherit; background: var(--accent); transition: width .2s ease; }
+.apk-update-progress small { position: absolute; inset-inline-end: 0; bottom: 12px; color: var(--muted); font-size: 10px; }
+.pwa-update-banner { position: fixed; z-index: 20; left: 50%; right: auto; bottom: max(20px, env(safe-area-inset-bottom)); transform: translateX(-50%); max-width: 90vw; white-space: nowrap; padding: 12px 20px; border: 1px solid var(--accent); border-radius: 999px; background: var(--accent); color: var(--background); box-shadow: var(--shadow); font-weight: 800; animation: card-enter .35s ease both; }
 .page { min-height: 60vh; }
 .page-transition-shell { animation: page-transition .34s cubic-bezier(.2,.7,.25,1) both; }
 @keyframes page-transition { from { opacity: 0; transform: translate3d(0, 10px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
@@ -526,6 +533,8 @@ audio { display: none; }
 @media (max-width: 760px) {
   .topbar { height: 65px; padding: 0 5vw; }
   .main-content { width: 90vw; margin-top: 24px; }
+  .apk-update-banner { grid-template-columns: 1fr; }
+  .apk-update-banner > .button { width: 100%; }
   .hero-panel { min-height: 355px; align-items: flex-start; padding: 34px 25px; border-radius: 25px; }
   .hero-copy { max-width: 310px; }
   .hero-copy h1 { font-size: 54px; }
@@ -560,6 +569,10 @@ audio { display: none; }
   .mini-info { min-width: 48px; }
   .mini-control { width: 25px; }
   .speed-select { width: 50px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .apk-update-banner, .pwa-update-banner { animation: none; }
+  .apk-update-progress span { transition: none; }
 }
 @media (max-width: 420px) {
   .install-small { padding: 8px 9px; font-size: 10px; }
