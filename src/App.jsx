@@ -5,7 +5,7 @@ import { Geolocation } from '@capacitor/geolocation';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Preferences } from '@capacitor/preferences';
 import reciterSnapshot from './data/mp3quran-reciter-cache.json';
-import { RECITER_PRIORITY } from './data/reciterPriority.js';
+import { chooseReciters } from './data/reciters.js';
 import { SURAHS } from './data/surahs.js';
 import { APP_NAME, APK_URL, DEVELOPER_NAME, TELEGRAM_USERNAME, WHATSAPP_NUMBER } from './config.js';
 
@@ -51,42 +51,7 @@ const DEFAULT_SETTINGS = {
   prayerSettings: Object.fromEntries(PRAYERS.map((prayer) => [prayer.id, { enabled: true, silent: false, offset: 0, voice: '' }]))
 };
 const normalizeArabic = (value) => value.normalize('NFD').replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/[ئىي]/g, 'ي').replace(/[ؤو]/g, 'و').replace(/\s+/g, '').trim();
-const arabicNameParts = (value) => {
-  const parts = value.normalize('NFD').replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/[ئىي]/g, 'ي').replace(/[ؤو]/g, 'و').split(/\s+/).filter(Boolean);
-  return parts.map((part, index) => {
-    if (part === 'عبد' && parts[index + 1]) return `عبد${parts[index + 1]}`;
-    if (index > 0 && parts[index - 1] === 'عبد') return '';
-    return part;
-  }).filter(Boolean);
-};
-const matchesArabicName = (priority, actual) => {
-  const expected = arabicNameParts(priority);
-  const found = arabicNameParts(actual);
-  return expected.length > 0 && expected.every((part) => found.includes(part));
-};
-const eligibleMoshaf = (moshaf) => moshaf.rewaya_id === 1 && Number(moshaf.surah_total) === 114 && String(moshaf.surah_list).split(',').length === 114;
 const allMoshafs = (data) => (data?.reciters || []).flatMap((reciter) => (reciter.moshaf || []).map((moshaf) => ({ ...moshaf, reciter })));
-
-function chooseReciters(data) {
-  const rows = (data?.reciters || []).map((reciter) => ({
-    ...reciter,
-    moshaf: (reciter.moshaf || []).find(eligibleMoshaf)
-  })).filter((reciter) => reciter.moshaf);
-  const ordered = [];
-  const used = new Set();
-  for (const name of RECITER_PRIORITY) {
-    const reciter = rows.find((candidate) => !used.has(candidate.id) && (
-      normalizeArabic(candidate.name) === normalizeArabic(name) || matchesArabicName(name, candidate.name)
-    ));
-    if (reciter && !used.has(reciter.id)) {
-      ordered.push(reciter);
-      used.add(reciter.id);
-    }
-  }
-  const remaining = rows.filter((reciter) => !used.has(reciter.id))
-    .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
-  return [...ordered, ...remaining].slice(0, 100);
-}
 
 function readStored(key, fallback) {
   try {
@@ -164,7 +129,9 @@ function App() {
   const selectedMoshaf = selectedReciter?.moshaf;
   const native = Capacitor.isNativePlatform();
 
-  const hafsReciters = useMemo(() => chooseReciters(reciterData), [reciterData]);
+  const hafsReciters = useMemo(() => chooseReciters(reciterData, (missing) => {
+    if (import.meta.env.DEV) console.warn('Priority reciters not found with a complete Hafs mushaf:', missing);
+  }).reciters, [reciterData]);
   const riwayat = useMemo(() => allMoshafs(reciterData).filter((entry) => entry.rewaya_id !== 1), [reciterData]);
   const activeLocation = settings.coordinates || settings.city;
   const prayerTimes = useMemo(() => {
