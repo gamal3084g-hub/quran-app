@@ -147,6 +147,19 @@ html[data-theme="sunset"] {
 .continue-progress { height: 3px; flex: 1; margin-right: auto; overflow: hidden; border-radius: 4px; background: var(--line); }
 .continue-progress i { display: block; width: 36%; height: 100%; background: var(--accent); }
 .arrow-circle { width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 50%; color: var(--accent); }
+.hijri-date-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 0; padding: 13px 17px; border: 1px solid var(--line); border-radius: 15px; color: var(--muted); background: var(--surface-soft); font-size: 11px; }
+.hijri-date-card b { color: var(--accent); font-size: 13px; }
+.islamic-events-card, .daily-ayah-card { margin-top: 30px; padding: 19px; border: 1px solid var(--line); border-radius: var(--card-radius); background: var(--surface-raised); }
+.islamic-events-card .section-heading, .daily-ayah-card .section-heading { margin: 0 0 14px; }
+.islamic-events-list { display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px; }
+.islamic-events-list article { display: flex; align-items: center; gap: 11px; min-height: 48px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
+.event-date { flex: 0 0 auto; color: var(--accent); font-size: 10px; }
+.islamic-events-list b { font-size: 11px; }
+.event-date-note { display: block; margin-top: 12px; color: var(--muted); font-size: 9px; }
+.daily-ayah-card blockquote { margin: 0; padding: 16px 4px; color: var(--text); font: 28px/1.9 'Amiri', serif; text-align: center; }
+.daily-ayah-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.daily-ayah-actions small { flex: 1 1 100%; color: var(--accent); font-size: 10px; }
+.daily-ayah-card .tanzil-credit { display: block; margin-top: 10px; }
 
 .segmented { display: flex; width: fit-content; gap: 4px; margin: 20px 0; padding: 4px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); }
 .segmented button { min-width: 142px; padding: 9px 14px; border: 0; border-radius: 10px; color: var(--muted); background: transparent; font-size: 12px; }
@@ -246,6 +259,19 @@ html[data-theme="sunset"] {
 .prayer-detail-name small { display: block; min-height: 18px; margin-top: 4px; color: var(--muted); font-size: 9px; font-weight: 400; }
 .prayer-detail-card > b { color: var(--accent); font-size: 17px; }
 .prayer-detail-next { border-color: var(--accent); background: var(--accent-soft); }
+.qibla-card { display: grid; justify-items: center; gap: 12px; margin: 20px 0; padding: 20px; border: 1px solid var(--line); border-radius: 20px; background: var(--surface-raised); text-align: center; }
+.qibla-card-heading { width: 100%; display: flex; align-items: center; justify-content: space-between; text-align: right; }
+.qibla-card-heading h2 { margin: 3px 0 0; font-size: 20px; }
+.qibla-card-heading > b { color: var(--accent); font-size: 17px; }
+.qibla-card-heading > b small { font-size: 9px; font-weight: 400; }
+.compass-dial { width: 190px; height: 190px; position: relative; border: 1px solid var(--accent); border-radius: 50%; background: radial-gradient(circle, var(--accent-soft), var(--surface) 72%); box-shadow: inset 0 0 0 10px var(--surface-soft), inset 0 0 0 11px var(--line); }
+.compass-dial:before, .compass-dial:after { content: ""; position: absolute; inset: 20px; border: 1px dashed var(--line); border-radius: 50%; }
+.compass-dial:after { inset: 50%; border: 0; border-top: 1px solid var(--line); border-radius: 0; transform: rotate(45deg); }
+.compass-north { position: absolute; z-index: 1; top: 13px; left: 50%; color: var(--accent); font-size: 10px; transform: translateX(-50%); }
+.compass-needle { position: absolute; z-index: 2; top: 50%; left: 50%; width: 2px; height: 66px; transform-origin: 50% 50%; background: linear-gradient(var(--accent), transparent); transition: transform .2s ease-out; }
+.compass-needle i { position: absolute; top: -11px; left: 50%; color: var(--accent); font-size: 25px; font-style: normal; transform: translateX(-50%); }
+.compass-center { position: absolute; z-index: 3; top: 50%; left: 50%; width: 12px; height: 12px; border: 2px solid var(--accent); border-radius: 50%; background: var(--surface); transform: translate(-50%, -50%); }
+.qibla-card p { max-width: 470px; margin: 0; color: var(--muted); font-size: 10px; line-height: 1.8; }
 .notice-card { display: flex; align-items: flex-start; gap: 12px; margin: 18px 0; padding: 15px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface-soft); }
 .adhan-checklist { margin: 20px 0; padding: 17px; border: 1px solid var(--line); border-radius: 19px; background: var(--surface-raised); }
 .adhan-checklist .section-heading { margin-top: 0; }
@@ -451,6 +477,11 @@ audio { display: none; }
 .theme-card-sample i { flex: 1; border-radius: 5px; background: var(--accent-soft); }
 .theme-card-sample i:first-child { flex: 2; background: var(--accent); opacity: .55; }
 .settings-city { display: flex; gap: 8px; }
+.settings-prayer-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.settings-prayer-options label, .settings-font-control { display: grid; gap: 7px; color: var(--muted); font-size: 10px; }
+.settings-prayer-options select { min-height: 42px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 12px; color: var(--text); background: var(--surface-raised); }
+.settings-font-control { grid-template-columns: auto 1fr; align-items: center; }
+.settings-font-control input { width: 100%; accent-color: var(--accent); }
 .install-area { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 18px; }
 .full-player-backdrop { position: fixed; z-index: 45; inset: 0; display: grid; place-items: center; overflow-y: auto; padding: 50px 20px 30px; background: radial-gradient(ellipse at 50% 30%, var(--surface-raised), var(--background) 72%); animation: rise-in .25s ease both; }
 .full-player-close { position: absolute; top: max(20px, env(safe-area-inset-top)); right: 24px; width: 45px; height: 45px; border: 1px solid var(--line); border-radius: 50%; color: var(--text); background: var(--surface-soft); font-size: 28px; }
@@ -512,6 +543,8 @@ audio { display: none; }
   .reciter-grid { grid-template-columns: 1fr; }
   .prayer-list { grid-template-columns: repeat(2, 1fr); }
   .prayer-detail-card:last-child { grid-column: span 2; min-height: 115px; }
+  .settings-prayer-options { grid-template-columns: 1fr; }
+  .qibla-card { padding: 16px; }
   .prayer-location { align-items: center; }
   .prayer-location .button { margin-right: auto; }
   .prayer-location select { width: 100%; }
@@ -544,6 +577,10 @@ audio { display: none; }
   .mini-control.play-main { width: 31px; height: 31px; }
   .mini-close { display: none; }
   .theme-grid { grid-template-columns: repeat(2, 1fr); }
+  .islamic-events-list { grid-template-columns: 1fr; }
+  .hijri-date-card { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .daily-ayah-card { padding: 14px; }
+  .daily-ayah-card blockquote { font-size: 24px; }
   .about-card { padding: 24px 17px; }
   .contact-button { min-width: 120px; }
 }

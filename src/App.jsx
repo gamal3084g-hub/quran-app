@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CalculationMethod, Coordinates, PrayerTimes } from 'adhan';
+import { CalculationMethod, Coordinates, Madhab, PrayerTimes, Qibla } from 'adhan';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Directory, Filesystem } from '@capacitor/filesystem';
@@ -35,6 +35,47 @@ const PRAYERS = [
   { id: 'maghrib', name: 'المغرب' },
   { id: 'isha', name: 'العشاء' }
 ];
+const CALCULATION_METHODS = [
+  { id: 'Egyptian', name: 'الهيئة المصرية العامة للمساحة' },
+  { id: 'MuslimWorldLeague', name: 'رابطة العالم الإسلامي' },
+  { id: 'UmmAlQura', name: 'أم القرى' },
+  { id: 'NorthAmerica', name: 'أمريكا الشمالية' },
+  { id: 'Karachi', name: 'كراتشي' },
+  { id: 'Dubai', name: 'دبي' },
+  { id: 'Kuwait', name: 'الكويت' },
+  { id: 'Qatar', name: 'قطر' },
+  { id: 'Singapore', name: 'سنغافورة' },
+  { id: 'Turkey', name: 'تركيا' },
+  { id: 'Tehran', name: 'طهران' },
+  { id: 'MoonsightingCommittee', name: 'لجنة رؤية الهلال' }
+];
+const ISLAMIC_EVENTS = [
+  { month: 1, day: 1, name: 'رأس السنة الهجرية' },
+  { month: 1, day: 10, name: 'يوم عاشوراء' },
+  { month: 3, day: 12, name: 'المولد النبوي' },
+  { month: 7, day: 27, name: 'الإسراء والمعراج' },
+  { month: 8, day: 15, name: 'النصف من شعبان' },
+  { month: 9, day: 1, name: 'بداية شهر رمضان' },
+  { month: 9, day: 27, name: 'تحرّي ليلة القدر' },
+  { month: 10, day: 1, name: 'عيد الفطر' },
+  { month: 12, day: 9, name: 'يوم عرفة' },
+  { month: 12, day: 10, name: 'عيد الأضحى' }
+];
+const CALCULATION_METHOD_CREATORS = {
+  Egyptian: CalculationMethod.Egyptian,
+  MuslimWorldLeague: CalculationMethod.MuslimWorldLeague,
+  UmmAlQura: CalculationMethod.UmmAlQura,
+  NorthAmerica: CalculationMethod.NorthAmerica,
+  Karachi: CalculationMethod.Karachi,
+  Dubai: CalculationMethod.Dubai,
+  Kuwait: CalculationMethod.Kuwait,
+  Qatar: CalculationMethod.Qatar,
+  Singapore: CalculationMethod.Singapore,
+  Turkey: CalculationMethod.Turkey,
+  Tehran: CalculationMethod.Tehran,
+  MoonsightingCommittee: CalculationMethod.MoonsightingCommittee
+};
+const HIJRI_DATE_FORMATTER = new Intl.DateTimeFormat('ar-EG-u-ca-islamic-umalqura', { day: 'numeric', month: 'long', year: 'numeric' });
 const AZKAR_QUICK_FILTERS = [
   { id: 'quick:morning', title: 'الصباح', match: 'أذكار الصباح والمساء' },
   { id: 'quick:evening', title: 'المساء', match: 'أذكار الصباح والمساء' },
@@ -60,6 +101,8 @@ const CITIES = [
 const DEFAULT_SETTINGS = {
   city: CITIES[0],
   coordinates: null,
+  calculationMethod: 'Egyptian',
+  asrSchool: 'shafi',
   adhanEnabled: true,
   defaultVoice: ADHANS[0].id,
   fajrVoice: ADHANS[0].id,
@@ -116,6 +159,28 @@ function formatDuration(seconds) {
 
 function localDateKey(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function prayerCalculationParameters(settings) {
+  const createParameters = CALCULATION_METHOD_CREATORS[settings.calculationMethod] || CalculationMethod.Egyptian;
+  const parameters = createParameters();
+  parameters.madhab = settings.asrSchool === 'hanafi' ? Madhab.Hanafi : Madhab.Shafi;
+  return parameters;
+}
+
+function findUpcomingIslamicEvents(dateKey, limit = 4) {
+  const [year, month, day] = dateKey.split('-').map(Number);
+  const start = new Date(year, month - 1, day);
+  const hijriDate = new Intl.DateTimeFormat('en-US-u-ca-islamic-umalqura-nu-latn', { day: 'numeric', month: 'numeric' });
+  const gregorianDate = new Intl.DateTimeFormat('ar-EG', { day: 'numeric', month: 'short' });
+  const events = [];
+  for (let offset = 0; offset < 380 && events.length < limit; offset += 1) {
+    const date = new Date(start.getFullYear(), start.getMonth(), start.getDate() + offset);
+    const parts = Object.fromEntries(hijriDate.formatToParts(date).map((part) => [part.type, part.value]));
+    const event = ISLAMIC_EVENTS.find((item) => item.month === Number(parts.month) && item.day === Number(parts.day));
+    if (event) events.push({ ...event, date: gregorianDate.format(date) });
+  }
+  return events;
 }
 
 function formatBytes(bytes) {
@@ -226,6 +291,8 @@ function App() {
   const [audioBookmark, setAudioBookmark] = useState(() => readStored('audio-playback-position', null));
   const [prayerClock, setPrayerClock] = useState(Date.now());
   const [now, setNow] = useState(Date.now());
+  const [compassEnabled, setCompassEnabled] = useState(false);
+  const [compassHeading, setCompassHeading] = useState(null);
   const [scheduleDate, setScheduleDate] = useState(() => new Date().toDateString());
   const [scheduledUntil, setScheduledUntil] = useState(() => readStored('adhan-scheduled-until', ''));
   const [notificationPermission, setNotificationPermission] = useState('unknown');
@@ -241,6 +308,7 @@ function App() {
   const playedPrayerTimesRef = useRef(new Set());
   const mushafRef = useRef(null);
   const mushafTouchStartRef = useRef(null);
+  const pendingAyahRef = useRef(null);
   const pageFlipTimerRef = useRef(null);
   const pendingSurahRef = useRef(null);
   const legacyMushafBookmarkRef = useRef(readStored('mushaf-current-page', null) === null && readStored('mushaf-page-bookmark', null) === null);
@@ -261,16 +329,26 @@ function App() {
   }).reciters, [reciterData]);
   const riwayat = useMemo(() => allMoshafs(reciterData).filter((entry) => entry.rewaya_id !== 1), [reciterData]);
   const activeLocation = settings.coordinates || settings.city;
+  const currentDateKey = localDateKey(new Date(now));
+  const hijriDate = HIJRI_DATE_FORMATTER.format(new Date(now));
+  const upcomingEvents = useMemo(() => findUpcomingIslamicEvents(currentDateKey), [currentDateKey]);
+  const quranVerses = useMemo(() => quran?.surahs.flatMap((item) => item.ayahs.map((ayah) => ({ ...ayah, surah: item.number }))) || [], [quran]);
+  const dailyVerse = useMemo(() => {
+    if (!quranVerses.length) return null;
+    const dateNumber = Number(currentDateKey.replace(/-/g, '')) || 0;
+    return quranVerses[dateNumber % quranVerses.length];
+  }, [currentDateKey, quranVerses]);
+  const qiblaBearing = useMemo(() => Qibla(new Coordinates(activeLocation.lat, activeLocation.lon)), [activeLocation]);
   const prayerTimes = useMemo(() => {
     try {
       const date = dateForLocation(prayerClock, activeLocation);
       const coordinates = new Coordinates(activeLocation.lat, activeLocation.lon);
-      return new PrayerTimes(coordinates, date, CalculationMethod.Egyptian());
+      return new PrayerTimes(coordinates, date, prayerCalculationParameters(settings));
     } catch (error) {
       console.error('تعذر حساب مواقيت الصلاة', error);
       return null;
     }
-  }, [activeLocation, prayerClock]);
+  }, [activeLocation, prayerClock, settings.asrSchool, settings.calculationMethod]);
   const prayerRows = useMemo(() => prayerTimes ? PRAYERS.map((prayer) => ({ ...prayer, time: prayerTimes[prayer.id] })) : [], [prayerTimes]);
   const nextPrayer = prayerRows.find((prayer) => prayer.time > now) || (prayerRows[0] ? { ...prayerRows[0], time: new Date(prayerRows[0].time.getTime() + 86400000) } : null);
   const surah = SURAHS.find((item) => item.number === selectedSurah);
@@ -375,17 +453,27 @@ function App() {
   }, [activeLocation]);
 
   useEffect(() => {
-    if (page !== 'mushaf' || (quran && pagesData)) return;
+    if (page !== 'home' || quran) return;
+    import('./data/quran.json')
+      .then((module) => setQuran(module.default))
+      .catch((error) => {
+        console.error('تعذر تحميل آية اليوم', error);
+        showNotice('حصلت مشكلة في تحميل القرآن. حدّث الصفحة وحاول تاني.');
+      });
+  }, [page, quran]);
+
+  useEffect(() => {
+    if (page !== 'mushaf' || pagesData) return;
     Promise.all([import('./data/quran.json'), import('./data/pages.json')])
       .then(([quranModule, pagesModule]) => {
-        setQuran(quranModule.default);
+        setQuran((current) => current || quranModule.default);
         setPagesData(pagesModule.default);
       })
       .catch((error) => {
         console.error('تعذر تحميل نص المصحف', error);
         showNotice('حصلت مشكلة في تحميل نص المصحف. حدّث الصفحة وحاول تاني.');
       });
-  }, [page, quran, pagesData]);
+  }, [page, pagesData]);
 
   useEffect(() => {
     if (page !== 'azkar' || azkarData) return;
@@ -423,6 +511,25 @@ function App() {
   }, [native]);
 
   useEffect(() => {
+    if (!compassEnabled || page !== 'prayer') return;
+    const updateHeading = (event) => {
+      const sensor = event;
+      const heading = Number.isFinite(sensor.webkitCompassHeading)
+        ? sensor.webkitCompassHeading
+        : sensor.absolute && Number.isFinite(sensor.alpha)
+          ? (360 - sensor.alpha + 360) % 360
+          : null;
+      if (heading !== null) setCompassHeading(heading);
+    };
+    window.addEventListener('deviceorientationabsolute', updateHeading);
+    window.addEventListener('deviceorientation', updateHeading);
+    return () => {
+      window.removeEventListener('deviceorientationabsolute', updateHeading);
+      window.removeEventListener('deviceorientation', updateHeading);
+    };
+  }, [compassEnabled, page]);
+
+  useEffect(() => {
     if (downloadsHydrated && downloads.some((item) => item.status === 'queued')) processDownloadQueue();
   }, [downloads, downloadsHydrated]);
 
@@ -449,6 +556,13 @@ function App() {
       if (targetPage) setMushafPage(targetPage);
       pendingSurahRef.current = null;
     }
+  }, [page, pagesData, pageByAyah]);
+
+  useEffect(() => {
+    if (!pagesData || page !== 'mushaf' || !pendingAyahRef.current) return;
+    const targetPage = pageByAyah.get(`${pendingAyahRef.current.surah}:${pendingAyahRef.current.ayah}`);
+    if (targetPage) setMushafPage(targetPage);
+    pendingAyahRef.current = null;
   }, [page, pagesData, pageByAyah]);
 
   useEffect(() => {
@@ -735,7 +849,7 @@ function App() {
     const schedule = [];
     const today = new Date();
     const coordinates = new Coordinates(activeLocation.lat, activeLocation.lon);
-    const method = CalculationMethod.Egyptian();
+    const method = prayerCalculationParameters(settings);
     const days = [];
     for (let day = 0; day < 14; day += 1) {
       const date = dateForLocation(today.getTime(), activeLocation, day);
@@ -872,6 +986,25 @@ function App() {
     } catch (error) {
       console.error('تعذر تحديد الموقع', error);
       showNotice('مش قادر أحدد موقعك. اختار المدينة يدويًا.');
+    }
+  }
+
+  async function enableCompass() {
+    const orientationApi = window.DeviceOrientationEvent;
+    if (!orientationApi) {
+      showNotice('جهازك لا يدعم حساس الاتجاه. تقدر تستخدم زاوية القبلة الظاهرة من الشمال.');
+      return;
+    }
+    try {
+      if (typeof orientationApi.requestPermission === 'function') {
+        const permission = await orientationApi.requestPermission();
+        if (permission !== 'granted') throw new Error('لم يتم السماح باستخدام حساس الاتجاه.');
+      }
+      setCompassHeading(null);
+      setCompassEnabled(true);
+    } catch (error) {
+      console.error('تعذر تفعيل بوصلة القبلة', error);
+      showNotice('لم نتمكن من تفعيل البوصلة. اسمح بحساس الاتجاه من إعدادات المتصفح وحاول مرة أخرى.');
     }
   }
 
@@ -1692,6 +1825,112 @@ function App() {
     setPage('mushaf');
   }
 
+  function openAyahInMushaf(ayah) {
+    const readingPosition = { surah: ayah.surah, ayah: ayah.number };
+    setBookmark(readingPosition);
+    saveStored('quran-bookmark', readingPosition);
+    pendingSurahRef.current = null;
+    if (pagesData) {
+      const targetPage = pageByAyah.get(`${ayah.surah}:${ayah.number}`);
+      if (targetPage) navigateMushafPage(targetPage, targetPage < mushafPage ? 'previous' : 'next');
+    } else {
+      pendingAyahRef.current = readingPosition;
+    }
+    setPage('mushaf');
+  }
+
+  async function shareAyahAsImage(ayah) {
+    if (!ayah?.text || !ayah.surah || !ayah.number) {
+      showNotice('الآية غير متاحة للمشاركة حاليًا.');
+      return;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1080;
+      canvas.height = 1500;
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Canvas غير متاح لإنشاء صورة الآية.');
+      const styles = getComputedStyle(document.documentElement);
+      const background = styles.getPropertyValue('--background').trim() || '#071d19';
+      const surface = styles.getPropertyValue('--surface').trim() || '#0e2923';
+      const accent = styles.getPropertyValue('--accent').trim() || '#d7b86a';
+      const textColor = styles.getPropertyValue('--text').trim() || '#f3efe3';
+      const gradient = context.createLinearGradient(0, 0, canvas.width, canvas.height);
+      gradient.addColorStop(0, background);
+      gradient.addColorStop(1, surface);
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.strokeStyle = accent;
+      context.lineWidth = 3;
+      context.strokeRect(34, 34, canvas.width - 68, canvas.height - 68);
+      context.textAlign = 'center';
+      context.direction = 'rtl';
+      context.fillStyle = accent;
+      context.font = '700 40px Cairo, sans-serif';
+      context.fillText(APP_NAME, canvas.width / 2, 150);
+      context.font = '28px Cairo, sans-serif';
+      context.fillText('آية من القرآن الكريم', canvas.width / 2, 222);
+
+      let fontSize = 58;
+      let lines = [];
+      const makeLines = () => {
+        context.font = `${fontSize}px Amiri, serif`;
+        const words = ayah.text.split(/\s+/);
+        const result = [];
+        let line = '';
+        words.forEach((word) => {
+          const candidate = line ? `${line} ${word}` : word;
+          if (line && context.measureText(candidate).width > 900) {
+            result.push(line);
+            line = word;
+          } else {
+            line = candidate;
+          }
+        });
+        if (line) result.push(line);
+        return result;
+      };
+      lines = makeLines();
+      while (lines.length * fontSize * 1.65 > 760 && fontSize > 32) {
+        fontSize -= 2;
+        lines = makeLines();
+      }
+      context.fillStyle = textColor;
+      context.font = `${fontSize}px Amiri, serif`;
+      context.textBaseline = 'middle';
+      const lineHeight = fontSize * 1.65;
+      const firstLineY = 720 - ((lines.length - 1) * lineHeight) / 2;
+      lines.forEach((line, index) => context.fillText(line, canvas.width / 2, firstLineY + index * lineHeight, 940));
+      context.textBaseline = 'alphabetic';
+      context.fillStyle = accent;
+      context.font = '700 34px Cairo, sans-serif';
+      context.fillText(`${SURAHS[ayah.surah - 1]?.name || `سورة ${ayah.surah}`} · الآية ${ayah.number}`, canvas.width / 2, 1235);
+      context.fillStyle = textColor;
+      context.font = '24px Cairo, sans-serif';
+      context.fillText('Quran text: Tanzil Project (tanzil.net)', canvas.width / 2, 1320);
+
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('تعذر إنشاء ملف صورة الآية.');
+      const filename = `آية-${ayah.surah}-${ayah.number}.png`;
+      const file = new File([blob], filename, { type: 'image/png' });
+      if (navigator.share && navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file], title: 'آية من القرآن الكريم' });
+      } else {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showNotice('اتحفظت صورة الآية على جهازك.');
+      }
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      console.error('تعذر مشاركة صورة الآية', error);
+      showNotice('تعذر إنشاء صورة الآية أو مشاركتها.');
+    }
+  }
+
   function jumpToJuz(number) {
     const start = pagesData?.juzStarts[number - 1];
     const targetPage = start && pageByAyah.get(`${start[0]}:${start[1]}`);
@@ -1760,6 +1999,7 @@ function App() {
           <div className="hero-ornament" aria-hidden="true"><Logo /></div>
           <div className="hero-verse">﴿ وَاذْكُر رَّبَّكَ إِذَا نَسِيتَ ﴾<small>سورة الكهف · ٢٤</small></div>
         </section>
+        <div className="hijri-date-card"><span>التاريخ الهجري</span><b>{hijriDate}</b></div>
         <PrayerStrip />
         <div className="section-heading">
           <div><span className="eyebrow">ابدأ رحلتك</span><h2>وجهتك اليوم</h2></div>
@@ -1770,6 +2010,11 @@ function App() {
           <button className="feature-card feature-mushaf" onClick={() => setPage('mushaf')}><span className="feature-icon">۞</span><span className="feature-title">مصحفك معك</span><small>النص العثماني كاملًا</small><span className="feature-arrow">←</span></button>
           <button className="feature-card feature-prayer" onClick={() => setPage('prayer')}><span className="feature-icon">☼</span><span className="feature-title">على موعد الصلاة</span><small>حساب محلي لموقعك</small><span className="feature-arrow">←</span></button>
         </div>
+        <section className="islamic-events-card">
+          <div className="section-heading section-heading-tight"><div><span className="eyebrow">على التقويم الهجري</span><h2>مناسبات قادمة</h2></div></div>
+          <div className="islamic-events-list">{upcomingEvents.map((event) => <article key={`${event.name}-${event.date}`}><span className="event-date">{event.date}</span><b>{event.name}</b></article>)}</div>
+          <small className="event-date-note">المواعيد تقديرية حسب تقويم أم القرى وقد تختلف حسب رؤية الهلال.</small>
+        </section>
         <div className="section-heading section-heading-tight">
           <div><span className="eyebrow">ختمتك مستنياك</span><h2>آخر موضع قراءة</h2></div>
           <button className="text-button" onClick={() => setPage('mushaf')}>تابع القراءة ←</button>
@@ -1777,6 +2022,14 @@ function App() {
         <button className="continue-card" onClick={() => setPage('mushaf')}>
           <span className="continue-medallion">۞</span><span><small>{SURAHS[bookmark.surah - 1]?.name || 'الفاتحة'}</small><b>الآية {bookmark.ayah} · صفحة {bookmark.page || mushafPage}</b></span><span className="continue-progress"><i /></span><span className="arrow-circle">←</span>
         </button>
+        <section className="daily-ayah-card">
+          <div className="section-heading section-heading-tight"><div><span className="eyebrow">من المصحف المحلي</span><h2>آية اليوم</h2></div></div>
+          {dailyVerse ? <>
+            <blockquote dir="rtl">{dailyVerse.text}</blockquote>
+            <div className="daily-ayah-actions"><small>{SURAHS[dailyVerse.surah - 1]?.name} · الآية {dailyVerse.number}</small><button className="button button-outline" onClick={() => openAyahInMushaf(dailyVerse)}>اقرأ في المصحف</button><button className="button button-gold" onClick={() => shareAyahAsImage(dailyVerse)}>شاركها كصورة</button></div>
+            <small className="tanzil-credit">النص: <a href="https://tanzil.net" target="_blank" rel="noreferrer">Tanzil Project</a></small>
+          </> : <div className="skeleton-lines" aria-label="جاري تحميل آية اليوم"><i /><i /><i /></div>}
+        </section>
         {audioReciter && <button className="continue-card audio-continue-card" onClick={() => playSurah(audioBookmark.surah, audioReciter)}>
           <span className="continue-medallion">♫</span><span><small>استكمل استماعك · {audioReciter.name}</small><b>{SURAHS[audioBookmark.surah - 1]?.name} · {formatDuration(audioBookmark.time)}</b></span><span className="continue-progress"><i /></span><span className="arrow-circle">▶</span>
         </button>}
@@ -1899,6 +2152,7 @@ function App() {
           <div className="mushaf-bottom">
             <button className={`button ${mushafBookmark === mushafPage ? 'button-gold' : 'button-outline'}`} onClick={() => { setMushafBookmark(mushafPage); saveStored('mushaf-page-bookmark', mushafPage); showNotice(`اتحفظت الصفحة ${mushafPage} في العلامات`); }}>احفظ علامة الصفحة</button>
             {mushafBookmark && mushafBookmark !== mushafPage && <button className="button button-outline" onClick={() => navigateMushafPage(mushafBookmark, mushafBookmark < mushafPage ? 'previous' : 'next')}>اذهب للعلامة · {mushafBookmark}</button>}
+            <button className="button button-outline" disabled={!pageAyahs[0]} onClick={() => shareAyahAsImage(pageAyahs[0])}>شارك آية من الصفحة</button>
             {selectedReciter && <button className="button button-gold" onClick={() => playSurah(pageAyahs[0]?.surah || selectedSurah)}>استمع للسورة ♫</button>}
           </div>
           <div className="mushaf-pagination">
@@ -1918,15 +2172,27 @@ function App() {
   }
 
   function PrayerPage() {
+    const calculationMethodName = CALCULATION_METHODS.find((item) => item.id === settings.calculationMethod)?.name || CALCULATION_METHODS[0].name;
+    const compassAngle = compassHeading === null ? qiblaBearing : (qiblaBearing - compassHeading + 360) % 360;
     return (
       <div className="page">
-        <div className="page-title"><span className="eyebrow">حساب محلي · الهيئة المصرية العامة للمساحة</span><h1>مواقيت الصلاة</h1><p>المواقيت بتتحسب على جهازك من غير الاعتماد على أي خدمة مواقيت خارجية.</p></div>
+        <div className="page-title"><span className="eyebrow">حساب محلي · {calculationMethodName}</span><h1>مواقيت الصلاة</h1><p>المواقيت بتتحسب على جهازك من غير الاعتماد على أي خدمة مواقيت خارجية.</p></div>
         <div className="prayer-location">
-          <span className="location-pin">⌖</span><div><b>{activeLocation.name || settings.city?.name}</b><small>طريقة الحساب: الهيئة المصرية العامة للمساحة</small></div>
+          <span className="location-pin">⌖</span><div><b>{activeLocation.name || settings.city?.name}</b><small>طريقة الحساب: {calculationMethodName}</small></div>
           <button className="button button-outline" onClick={chooseCurrentLocation}>استخدم موقعي</button>
           <select aria-label="اختيار المدينة" value={settings.city?.name || CITIES[0].name} onChange={(event) => { const city = CITIES.find((item) => item.name === event.target.value); setSettings((current) => ({ ...current, city, coordinates: null })); }}>{CITIES.map((city) => <option key={city.name}>{city.name}</option>)}</select>
         </div>
         <div className="prayer-list">{prayerRows.map((prayer, index) => <article key={prayer.id} className={`prayer-detail-card${nextPrayer?.id === prayer.id ? ' prayer-detail-next' : ''}`}><span className="prayer-number">0{index + 1}</span><span className="prayer-detail-name">{prayer.name}<small>{nextPrayer?.id === prayer.id ? `متبقي ${remainingCountdown()}` : 'على توقيت موقعك'}</small></span><b>{timeText(prayer.time, activeLocation.timeZone)}</b></article>)}</div>
+        <section className="qibla-card">
+          <div className="qibla-card-heading"><div><span className="eyebrow">اتجاه مكة المكرمة</span><h2>بوصلة القبلة</h2></div><b>{Math.round(qiblaBearing)}° <small>من الشمال</small></b></div>
+          <div className="compass-dial" aria-label={`اتجاه القبلة ${Math.round(qiblaBearing)} درجة`}>
+            <span className="compass-north">شمال</span>
+            <div className="compass-needle" style={{ transform: `translate(-50%, -50%) rotate(${compassAngle}deg)` }}><i>▲</i></div>
+            <span className="compass-center" />
+          </div>
+          <p>{compassHeading === null ? compassEnabled ? 'بانتظار إشارة حساس الاتجاه. من غيره، الزاوية محسوبة من الشمال.' : 'فعّل حساس الاتجاه لتحريك المؤشر مع جهازك. من غيره، الزاوية محسوبة من الشمال.' : `اتجاه الجهاز ${Math.round(compassHeading)}° — لفّ الجهاز حتى يشير المؤشر للقبلة.`} ابعد عن المعادن عشان تحسّن دقة البوصلة.</p>
+          <button className="button button-outline" onClick={() => { if (compassEnabled) { setCompassEnabled(false); setCompassHeading(null); } else enableCompass(); }}>{compassEnabled ? 'إيقاف البوصلة' : 'تشغيل بوصلة الجهاز'}</button>
+        </section>
         <div className="notice-card"><span>◷</span><p>{native ? `الأذان متجدول لحد ${scheduledUntil || 'جاري الحساب'}.` : 'الأذان في وقته بالظبط والتطبيق مقفول شغال في تطبيق الأندرويد فقط. على الموقع يشتغل والصفحة مفتوحة.'}</p></div>
         {native && <section className="adhan-checklist">
           <div className="section-heading section-heading-tight"><div><span className="eyebrow">إعداد الجهاز</span><h2>تأكد إن الأذان هيوصل</h2></div></div>
@@ -2209,6 +2475,13 @@ function App() {
       <div className="modal-heading"><div><span className="eyebrow">خليها على ذوقك</span><h2>الإعدادات والمظهر</h2></div><button className="icon-button" onClick={() => setSettingsOpen(false)}>×</button></div>
       <h3>اختار ثيمك</h3><div className="theme-grid">{THEMES.map((item) => <button key={item.id} className={`theme-preview theme-${item.id}${theme === item.id ? ' theme-active' : ''}`} onClick={() => changeTheme(item.id)}><span className="theme-topline"><Logo small /><span>{item.icon}</span></span><span className="theme-card-sample"><i /><i /><i /></span><b>{item.name}</b><small>{item.hint}</small></button>)}</div>
       <h3>الموقع</h3><div className="settings-city"><select value={settings.city?.name || CITIES[0].name} onChange={(event) => { const city = CITIES.find((item) => item.name === event.target.value); setSettings((current) => ({ ...current, city, coordinates: null })); }}>{CITIES.map((city) => <option key={city.name}>{city.name}</option>)}</select><button className="button button-outline" onClick={chooseCurrentLocation}>موقعي الحالي</button></div>
+      <h3>حساب مواقيت الصلاة</h3>
+      <div className="settings-prayer-options">
+        <label>طريقة الحساب<select value={settings.calculationMethod || 'Egyptian'} onChange={(event) => setSettings((current) => ({ ...current, calculationMethod: event.target.value }))}>{CALCULATION_METHODS.map((method) => <option key={method.id} value={method.id}>{method.name}</option>)}</select></label>
+        <label>المذهب لحساب العصر<select value={settings.asrSchool || 'shafi'} onChange={(event) => setSettings((current) => ({ ...current, asrSchool: event.target.value }))}><option value="shafi">الشافعي (ظل = 1)</option><option value="hanafi">الحنفي (ظل = 2)</option></select></label>
+      </div>
+      <h3>حجم خط المصحف</h3>
+      <label className="settings-font-control"><span>حجم الخط · {fontSize}px</span><input type="range" min="20" max="42" value={fontSize} onChange={(event) => { const value = Number(event.target.value); setFontSize(value); saveStored('quran-font-size', value); }} /></label>
       {!appInstalled && <div className="install-area"><button className="button button-gold" onClick={installSite}>تثبيت التطبيق / Install app</button><a className="button button-outline" href={APK_URL} download>تحميل APK للأندرويد</a></div>}
     </section></div>;
   }
