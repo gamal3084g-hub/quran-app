@@ -78,6 +78,7 @@ git push -u origin main
 - أرقام صفحات المصحف وأجزاءه مأخوذة من [بيانات Tanzil للقرآن](https://tanzil.net/res/text/metadata/quran-data.js)، المرخصة بموجب CC BY 3.0.
 - المصحف داخل التطبيق تخطيط نصّي للآيات وليس صور صفحات المصحف المطبوع.
 - حساب مواقيت الصلاة: مكتبة [Adhan](https://github.com/batoulapps/adhan-js).
+- بيانات الأذكار العربية: [Islamic Pro Azkar API](https://github.com/YousefAsalya/Islamic-Pro-azkar-API)، مرخصة MIT؛ نسخة الرخصة محفوظة في `src/data/azkar-LICENSE.txt`. لا تُحمّل الأذكار أو أصواتها من الإنترنت وقت التشغيل.
 - الأذان: [aladhan.com/download-adhans](https://aladhan.com/download-adhans)، بأسماء المؤذنين الظاهرة في صفحة الأذان داخل التطبيق.
 - تصميم وتطوير: جمال.
 - واتساب: https://wa.me/201032464431 — تيليجرام: https://t.me/FG_4Q (@FG_4Q).

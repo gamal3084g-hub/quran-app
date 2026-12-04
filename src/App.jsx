@@ -34,6 +34,14 @@ const PRAYERS = [
   { id: 'maghrib', name: 'المغرب' },
   { id: 'isha', name: 'العشاء' }
 ];
+const AZKAR_QUICK_FILTERS = [
+  { id: 'quick:morning', title: 'الصباح', match: 'أذكار الصباح والمساء' },
+  { id: 'quick:evening', title: 'المساء', match: 'أذكار الصباح والمساء' },
+  { id: 'quick:after-prayer', title: 'بعد الصلاة', match: 'الأذكار بعد السلام من الصلاة' },
+  { id: 'quick:sleep', title: 'النوم', match: 'أذكار النوم' },
+  { id: 'quick:waking', title: 'الاستيقاظ', match: 'أذكار الاستيقاظ من النوم' }
+];
+const TASBIH_PRESETS = ['سبحان الله', 'الحمد لله', 'الله أكبر', 'لا إله إلا الله', 'أستغفر الله', 'الصلاة على النبي'];
 const NEXT_PRAYER_NOTIFICATION_ID = 980000000;
 const PRAYER_NOTIFICATION_GROUP = 'quran-prayer-notifications';
 const CITIES = [
@@ -102,6 +110,10 @@ function formatDuration(seconds) {
   return `${Math.floor(seconds / 60).toString().padStart(2, '0')}:${Math.floor(seconds % 60).toString().padStart(2, '0')}`;
 }
 
+function localDateKey(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
 function Logo({ small = false }) {
   return <span className={`brand-mark${small ? ' brand-mark-small' : ''}`} aria-hidden="true"><img src="/icons/icon.svg" alt="" /></span>;
 }
@@ -112,6 +124,23 @@ function App() {
   const [settings, setSettings] = useState(() => ({ ...DEFAULT_SETTINGS, ...readStored('quran-settings', {}) }));
   const [reciterData, setReciterData] = useState(reciterSnapshot);
   const [quran, setQuran] = useState(null);
+  const [azkarData, setAzkarData] = useState(null);
+  const [azkarCategory, setAzkarCategory] = useState('quick:morning');
+  const [azkarCategorySearch, setAzkarCategorySearch] = useState('');
+  const [azkarProgress, setAzkarProgress] = useState(() => readStored('azkar-progress', {}));
+  const [azkarFavorites, setAzkarFavorites] = useState(() => readStored('azkar-favorites', []));
+  const [tasbihText, setTasbihText] = useState(() => readStored('tasbih-text', TASBIH_PRESETS[0]));
+  const [tasbihCustomText, setTasbihCustomText] = useState(() => readStored('tasbih-custom-text', ''));
+  const [tasbihCount, setTasbihCount] = useState(() => Math.max(0, Number(readStored('tasbih-count', 0)) || 0));
+  const [tasbihTarget, setTasbihTarget] = useState(() => Math.max(1, Number(readStored('tasbih-target', 33)) || 33));
+  const [tasbihCycleMode, setTasbihCycleMode] = useState(() => readStored('tasbih-cycle-mode', false));
+  const [tasbihCycleTarget, setTasbihCycleTarget] = useState(() => readStored('tasbih-cycle-target', 33));
+  const [tasbihCycles, setTasbihCycles] = useState(() => Math.max(0, Number(readStored('tasbih-cycles', 0)) || 0));
+  const [tasbihSound, setTasbihSound] = useState(() => readStored('tasbih-sound', false));
+  const [tasbihStats, setTasbihStats] = useState(() => {
+    const saved = readStored('tasbih-stats', {});
+    return { date: localDateKey(), todayCount: saved.date === localDateKey() ? Number(saved.todayCount) || 0 : 0, allTimeCount: Number(saved.allTimeCount) || 0 };
+  });
   const [reciterTab, setReciterTab] = useState('hafs');
   const [reciterSearch, setReciterSearch] = useState('');
   const [activeLetter, setActiveLetter] = useState('');
@@ -306,6 +335,16 @@ function App() {
         showNotice('حصلت مشكلة في تحميل نص المصحف. حدّث الصفحة وحاول تاني.');
       });
   }, [page, quran, pagesData]);
+
+  useEffect(() => {
+    if (page !== 'azkar' || azkarData) return;
+    import('./data/azkar.json')
+      .then((module) => setAzkarData(module.default))
+      .catch((error) => {
+        console.error('تعذر تحميل بيانات الأذكار', error);
+        showNotice('حصلت مشكلة في تحميل الأذكار. حدّث الصفحة وحاول تاني.');
+      });
+  }, [azkarData, page]);
 
   useEffect(() => {
     if (!pagesData || page !== 'mushaf') return;
@@ -1204,11 +1243,172 @@ function App() {
     </div>;
   }
 
+  function azkarItemKey(category, item) {
+    return `${category.id}:${item.id}`;
+  }
+
+  function toggleAzkarFavorite(key) {
+    const updated = azkarFavorites.includes(key)
+      ? azkarFavorites.filter((item) => item !== key)
+      : [...azkarFavorites, key];
+    setAzkarFavorites(updated);
+    saveStored('azkar-favorites', updated);
+  }
+
+  function countAzkarRepeat(category, item) {
+    const key = azkarItemKey(category, item);
+    const target = Math.max(1, Number(item.count) || 1);
+    const current = Math.min(target, Number(azkarProgress[key]) || 0);
+    if (current >= target) return;
+    const next = current + 1;
+    const updated = { ...azkarProgress, [key]: next };
+    setAzkarProgress(updated);
+    saveStored('azkar-progress', updated);
+    navigator.vibrate?.(next === target ? [35, 40, 35] : 18);
+  }
+
+  function playTasbihClick() {
+    if (!tasbihSound) return;
+    const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextConstructor) {
+      showNotice('الصوت القصير غير مدعوم على هذا الجهاز.');
+      return;
+    }
+    const context = new AudioContextConstructor();
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.frequency.value = 880;
+    gain.gain.value = 0.035;
+    oscillator.connect(gain);
+    gain.connect(context.destination);
+    oscillator.onended = () => context.close().catch((error) => console.error('تعذر إغلاق الصوت القصير', error));
+    oscillator.start();
+    oscillator.stop(context.currentTime + 0.035);
+  }
+
+  function incrementTasbih() {
+    if (!tasbihCycleMode && tasbihCount >= tasbihTarget) return;
+    const cycleGoal = Number(tasbihCycleTarget) === 99 ? 99 : 33;
+    const reached = tasbihCycleMode ? tasbihCount + 1 >= cycleGoal : tasbihCount + 1 >= tasbihTarget;
+    const nextCount = tasbihCycleMode && reached ? 0 : tasbihCount + 1;
+    setTasbihCount(nextCount);
+    saveStored('tasbih-count', nextCount);
+    if (tasbihCycleMode && reached) {
+      const nextCycles = tasbihCycles + 1;
+      setTasbihCycles(nextCycles);
+      saveStored('tasbih-cycles', nextCycles);
+    }
+    const today = localDateKey();
+    const currentStats = tasbihStats.date === today ? tasbihStats : { date: today, todayCount: 0, allTimeCount: tasbihStats.allTimeCount };
+    const nextStats = { ...currentStats, todayCount: currentStats.todayCount + 1, allTimeCount: currentStats.allTimeCount + 1 };
+    setTasbihStats(nextStats);
+    saveStored('tasbih-stats', nextStats);
+    navigator.vibrate?.(reached ? [50, 35, 50] : 15);
+    playTasbihClick();
+  }
+
+  function AzkarPage() {
+    const selectedQuickFilter = AZKAR_QUICK_FILTERS.find((item) => item.id === azkarCategory);
+    const categoryList = azkarData || [];
+    let visibleCategories = [];
+    if (azkarCategory === 'favorites') {
+      visibleCategories = categoryList.map((category) => ({
+        ...category,
+        array: category.array.filter((item) => azkarFavorites.includes(azkarItemKey(category, item)))
+      })).filter((category) => category.array.length > 0);
+    } else if (selectedQuickFilter) {
+      visibleCategories = categoryList.filter((category) => category.category.includes(selectedQuickFilter.match));
+    } else if (azkarCategory.startsWith('category:')) {
+      const categoryId = Number(azkarCategory.slice('category:'.length));
+      visibleCategories = categoryList.filter((category) => category.id === categoryId);
+    }
+    const availableCategories = categoryList.filter((category) => category.category.includes(azkarCategorySearch.trim()));
+
+    return (
+      <div className="page azkar-page">
+        <div className="page-title"><span className="eyebrow">حصن المسلم · بدون إنترنت</span><h1>الأذكار</h1><p>النصوص من ملف الأذكار العربي، وكل ذكر له عدّاد تكرار مستقل.</p></div>
+        <div className="azkar-filter-row">
+          {AZKAR_QUICK_FILTERS.map((item) => <button key={item.id} className={`azkar-filter${azkarCategory === item.id ? ' selected' : ''}`} onClick={() => setAzkarCategory(item.id)}>{item.title}</button>)}
+          <button className={`azkar-filter${azkarCategory === 'favorites' ? ' selected' : ''}`} onClick={() => setAzkarCategory('favorites')}>المفضلة · {azkarFavorites.length}</button>
+        </div>
+        <details className="azkar-category-picker">
+          <summary>كل موضوعات الأذكار · {categoryList.length || 132} موضوعًا</summary>
+          <label className="search-field"><span>⌕</span><input value={azkarCategorySearch} onChange={(event) => setAzkarCategorySearch(event.target.value)} placeholder="ابحث عن موضوع..." /></label>
+          <div className="azkar-category-list">{availableCategories.map((category) => <button key={category.id} className={azkarCategory === `category:${category.id}` ? 'selected' : ''} onClick={() => setAzkarCategory(`category:${category.id}`)}>{category.category}<small>{category.array.length} ذكر</small></button>)}</div>
+        </details>
+        {!azkarData ? <div className="skeleton-lines" aria-label="جاري تحميل الأذكار"><i /><i /><i /><i /></div> : visibleCategories.length === 0 ? <div className="empty-state">{azkarCategory === 'favorites' ? 'لسه مفيش أذكار محفوظة في المفضلة.' : 'مفيش أذكار في الموضوع ده.'}</div> : visibleCategories.map((category) => {
+          const totals = category.array.reduce((total, item) => {
+            const target = Math.max(1, Number(item.count) || 1);
+            const current = Math.min(target, Number(azkarProgress[azkarItemKey(category, item)]) || 0);
+            return { target: total.target + target, current: total.current + current };
+          }, { target: 0, current: 0 });
+          const percent = totals.target ? Math.round((totals.current / totals.target) * 100) : 0;
+          return <section className="azkar-category-section" key={category.id}>
+            <div className="azkar-progress-heading"><div><span className="eyebrow">تقدم الموضوع</span><h2>{category.category}</h2></div><b>{totals.current} / {totals.target}</b></div>
+            <div className="azkar-progress-track"><i style={{ width: `${percent}%` }} /></div>
+            <div className="azkar-list">{category.array.map((item) => {
+              const key = azkarItemKey(category, item);
+              const target = Math.max(1, Number(item.count) || 1);
+              const current = Math.min(target, Number(azkarProgress[key]) || 0);
+              const done = current >= target;
+              const favorite = azkarFavorites.includes(key);
+              return <article className={`azkar-card${done ? ' azkar-card-done' : ''}`} key={key}>
+                <button className={`favorite-button${favorite ? ' favorite-on' : ''}`} onClick={() => toggleAzkarFavorite(key)} aria-label={favorite ? 'إزالة الذكر من المفضلة' : 'إضافة الذكر للمفضلة'}>{favorite ? '♥' : '♡'}</button>
+                <p className="azkar-text" dir="rtl">{item.text}</p>
+                <button className="azkar-count-button" disabled={done} onClick={() => countAzkarRepeat(category, item)}>
+                  <b>{done ? 'تمّ الذكر' : `${current} / ${target}`}</b><small>{done ? 'اكتمل العدد' : `اضغط للتكرار · باقي ${target - current}`}</small>
+                </button>
+              </article>;
+            })}</div>
+          </section>;
+        })}
+        <p className="source-note">بيانات الأذكار العربية من Islamic Pro — مرخصة MIT. لا يتم تحميل أي صوت أو بيانات من الإنترنت.</p>
+      </div>
+    );
+  }
+
+  function TasbihPage() {
+    const target = tasbihCycleMode ? Number(tasbihCycleTarget) : tasbihTarget;
+    const progress = Math.min(100, Math.round((tasbihCount / target) * 100));
+    return (
+      <div className="page tasbih-page">
+        <div className="page-title"><span className="eyebrow">عدادك محفوظ على الجهاز</span><h1>السبحة</h1><p>اختار الذكر والهدف، واضغط على الدائرة للعدّ.</p></div>
+        <div className="tasbih-presets">{TASBIH_PRESETS.map((text) => <button key={text} className={tasbihText === text ? 'selected' : ''} onClick={() => { setTasbihText(text); saveStored('tasbih-text', text); }}>{text}</button>)}</div>
+        <div className="tasbih-custom"><input value={tasbihCustomText} onChange={(event) => setTasbihCustomText(event.target.value)} placeholder="اكتب ذكرًا خاصًا..." /><button className="button button-outline" onClick={() => { const text = tasbihCustomText.trim(); if (!text) { showNotice('اكتب الذكر الأول.'); return; } setTasbihText(text); saveStored('tasbih-text', text); saveStored('tasbih-custom-text', text); }}>استخدم الذكر</button></div>
+        <section className="tasbih-counter-card">
+          <span className="eyebrow">{tasbihText}</span>
+          <button className={`tasbih-counter${!tasbihCycleMode && tasbihCount >= target ? ' tasbih-complete' : ''}`} onClick={incrementTasbih} disabled={!tasbihCycleMode && tasbihCount >= target} aria-label={`العدد ${tasbihCount}، اضغط للتسبيح`}>
+            <span>{tasbihCount}</span><small>{tasbihCycleMode ? `من ${target} · ${tasbihCycles} دورة` : `من ${target}`}</small>
+          </button>
+          <div className="tasbih-progress-track"><i style={{ width: `${progress}%` }} /></div>
+          <div className="tasbih-controls">
+            <label><input type="checkbox" checked={tasbihCycleMode} onChange={(event) => { setTasbihCycleMode(event.target.checked); saveStored('tasbih-cycle-mode', event.target.checked); setTasbihCount(0); saveStored('tasbih-count', 0); }} /> وضع دورة ٣٣ / ٩٩</label>
+            {tasbihCycleMode ? <select aria-label="عدد التسبيحات في الدورة" value={tasbihCycleTarget} onChange={(event) => { const value = Number(event.target.value); setTasbihCycleTarget(value); saveStored('tasbih-cycle-target', value); setTasbihCount(0); saveStored('tasbih-count', 0); }}><option value="33">٣٣</option><option value="99">٩٩</option></select> : <label>الهدف<input type="number" min="1" max="9999" value={tasbihTarget} onChange={(event) => { const value = Math.max(1, Math.min(9999, Number(event.target.value) || 1)); setTasbihTarget(value); saveStored('tasbih-target', value); }} /></label>}
+            <label><input type="checkbox" checked={tasbihSound} onChange={(event) => { setTasbihSound(event.target.checked); saveStored('tasbih-sound', event.target.checked); }} /> صوت نقر اختياري</label>
+          </div>
+          <button className="button button-outline" onClick={() => { setTasbihCount(0); setTasbihCycles(0); saveStored('tasbih-count', 0); saveStored('tasbih-cycles', 0); }}>تصفير العداد</button>
+        </section>
+        <div className="tasbih-totals"><article><small>اليوم</small><b>{tasbihStats.date === localDateKey() ? tasbihStats.todayCount : 0}</b></article><article><small>الإجمالي</small><b>{tasbihStats.allTimeCount}</b></article></div>
+      </div>
+    );
+  }
+
+  function MorePage() {
+    return <div className="page more-page">
+      <div className="page-title"><span className="eyebrow">أدواتك اليومية</span><h1>المزيد</h1><p>مساحة الأذكار والسبحة ومعلومات التطبيق.</p></div>
+      <div className="feature-grid more-grid">
+        <button className="feature-card feature-mushaf" onClick={() => setPage('azkar')}><span className="feature-icon">◉</span><span className="feature-title">الأذكار</span><small>حصن المسلم · تعمل بدون إنترنت</small><span className="feature-arrow">←</span></button>
+        <button className="feature-card feature-prayer" onClick={() => setPage('tasbih')}><span className="feature-icon">✿</span><span className="feature-title">السبحة</span><small>عداد الذكر مع حفظ الإحصائيات</small><span className="feature-arrow">←</span></button>
+        <button className="feature-card feature-reciter" onClick={() => setPage('about')}><span className="feature-icon">ⓘ</span><span className="feature-title">عن التطبيق والمصادر</span><small>المطوّر وحقوق المحتوى</small><span className="feature-arrow">←</span></button>
+      </div>
+    </div>;
+  }
+
   function AboutPage() {
     return <div className="page about-page"><div className="about-card">
       <div className="about-logo"><Logo /></div><h1>{APP_NAME}</h1><p className="developer-line">تصميم وتطوير: {DEVELOPER_NAME}</p>
       <div className="contact-buttons"><a className="contact-button whatsapp" href={`https://wa.me/${WHATSAPP_NUMBER}`} target="_blank" rel="noreferrer"><span>◉</span> واتساب</a><a className="contact-button telegram" href={`https://t.me/${TELEGRAM_USERNAME}`} target="_blank" rel="noreferrer"><span>➤</span> تيليجرام</a></div>
-      <div className="credits"><h2>المصادر</h2><ul><li>الصوتيات: <a href="https://mp3quran.net" target="_blank" rel="noreferrer">MP3Quran.net</a></li><li>النص القرآني: <a href="https://tanzil.net" target="_blank" rel="noreferrer">Tanzil Project</a></li><li>حساب المواقيت: Adhan library</li><li>المؤذنون: مشاري راشد العفاسي، أحمد النفيس، حافظ مصطفى أوزجان، كارل جينكينز (Mass for Peace)، منصور الزهراني.</li><li>ملفات الأذان من <a href="https://aladhan.com/download-adhans" target="_blank" rel="noreferrer">aladhan.com/download-adhans</a>.</li></ul></div>
+      <div className="credits"><h2>المصادر</h2><ul><li>الصوتيات: <a href="https://mp3quran.net" target="_blank" rel="noreferrer">MP3Quran.net</a></li><li>النص القرآني: <a href="https://tanzil.net" target="_blank" rel="noreferrer">Tanzil Project</a></li><li>الأذكار: <a href="https://github.com/YousefAsalya/Islamic-Pro-azkar-API" target="_blank" rel="noreferrer">Islamic Pro — ترخيص MIT</a></li><li>حساب المواقيت: Adhan library</li><li>المؤذنون: مشاري راشد العفاسي، أحمد النفيس، حافظ مصطفى أوزجان، كارل جينكينز (Mass for Peace)، منصور الزهراني.</li><li>ملفات الأذان من <a href="https://aladhan.com/download-adhans" target="_blank" rel="noreferrer">aladhan.com/download-adhans</a>.</li></ul></div>
       {!appInstalled && <a className="download-apk" href={APK_URL} download>تحميل تطبيق أندرويد APK ↓</a>}
       <p className="rights-note">التلاوات متاحة مجانًا، والقرّاء وملفات الصوت مملوكة لأصحابها.</p>
     </div></div>;
@@ -1264,7 +1464,7 @@ function App() {
     { id: 'prayer', title: 'الصلاة', icon: '◷' },
     { id: 'favorites', title: 'المفضلة', icon: '♡' }
   ];
-  const pages = { home: HomePage, reciters: RecitersPage, surahs: SurahsPage, mushaf: MushafPage, prayer: PrayerPage, adhan: AdhanPage, favorites: FavoritesPage, about: AboutPage };
+  const pages = { home: HomePage, reciters: RecitersPage, surahs: SurahsPage, mushaf: MushafPage, prayer: PrayerPage, adhan: AdhanPage, favorites: FavoritesPage, azkar: AzkarPage, tasbih: TasbihPage, more: MorePage, about: AboutPage };
   const CurrentPage = pages[page] || HomePage;
 
   return (
@@ -1275,7 +1475,7 @@ function App() {
       <footer className="site-footer">
         <Logo small /><span>{APP_NAME}</span><a href="#" onClick={(event) => { event.preventDefault(); setPage('about'); }}>عن التطبيق والمصادر</a><span>تصميم وتطوير: {DEVELOPER_NAME}</span>
       </footer>
-      <nav className="bottom-nav" aria-label="التنقل الرئيسي">{NAV_ITEMS.map((item) => <button key={item.id} className={page === item.id || (page === 'surahs' && item.id === 'reciters') || (page === 'adhan' && item.id === 'prayer') ? 'nav-active' : ''} onClick={() => setPage(item.id)}><span>{item.icon}</span><small>{item.title}</small></button>)}<button className={page === 'about' ? 'nav-active' : ''} onClick={() => setPage('about')}><span>⋯</span><small>المزيد</small></button></nav>
+      <nav className="bottom-nav" aria-label="التنقل الرئيسي">{NAV_ITEMS.map((item) => <button key={item.id} className={page === item.id || (page === 'surahs' && item.id === 'reciters') || (page === 'adhan' && item.id === 'prayer') ? 'nav-active' : ''} onClick={() => setPage(item.id)}><span>{item.icon}</span><small>{item.title}</small></button>)}<button className={['about', 'more', 'azkar', 'tasbih'].includes(page) ? 'nav-active' : ''} onClick={() => setPage('more')}><span>⋯</span><small>المزيد</small></button></nav>
       {hasAudio && <section className="mini-player"><button className="mini-cover" onClick={() => setPlayerOpen(true)}>♫</button><button className="mini-info mini-info-button" onClick={() => setPlayerOpen(true)}><b>{activeVoice ? 'الأذان' : surah?.name}</b><small>{activeVoice ? ADHANS.find((item) => item.id === activeVoice)?.name || 'ملفك الخاص' : selectedReciter?.name}</small></button><button className="mini-control" onClick={() => changeSurah(-1)} disabled={Boolean(activeVoice)}>⏮</button><button className="mini-control play-main" onClick={togglePlayback}>{playing ? 'Ⅱ' : '▶'}</button><button className="mini-control" onClick={() => changeSurah(1)} disabled={Boolean(activeVoice)}>⏭</button><button className="mini-control" onClick={() => { setRepeat((value) => !value); showNotice(repeat ? 'التكرار متوقف' : 'التكرار مفعّل'); }}>{repeat ? '🔁' : '↻'}</button><select className="speed-select" value={speed} onChange={(event) => { const rate = Number(event.target.value); setSpeed(rate); if (audioRef.current) audioRef.current.playbackRate = rate; }} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select><button className="mini-close" onClick={() => { audioRef.current?.pause(); setPlaying(false); setActiveVoice(''); setHasAudio(false); }}>×</button><div className="mini-progress"><span>{formatDuration(currentTime)}</span><input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => { const value = Number(event.target.value); if (audioRef.current) audioRef.current.currentTime = value; setCurrentTime(value); }} /><span>{formatDuration(duration)}</span><i className="waveform" aria-hidden="true">{Array.from({ length: 28 }, (_, index) => <b key={index} style={{ height: `${5 + ((index * 7) % 18)}px` }} />)}</i></div></section>}
       <audio ref={audioRef} onTimeUpdate={() => {
         if (!audioRef.current) return;
