@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@capacitor/android": "^7.4.3",
+    "@capacitor/app": "^7.1.2",
     "@capacitor/core": "^7.4.3",
     "@capacitor/geolocation": "^7.1.5",
     "@capacitor/local-notifications": "^7.0.3",
@@ -20,8 +21,8 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^4.4.1",
     "@capacitor/cli": "^7.4.3",
+    "@vitejs/plugin-react": "^4.4.1",
     "vite": "^6.3.5",
     "vite-plugin-pwa": "^0.21.1"
   }

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CalculationMethod, Coordinates, PrayerTimes } from 'adhan';
 import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import { Geolocation } from '@capacitor/geolocation';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Preferences } from '@capacitor/preferences';
@@ -78,6 +79,17 @@ function dateForLocation(timestamp, location, daysFromNow = 0) {
   return new Date(Number(values.year), Number(values.month) - 1, Number(values.day) + daysFromNow);
 }
 
+function dateKeyForLocation(timestamp, location) {
+  const date = dateForLocation(timestamp, location);
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+}
+
+function isAppInstalled() {
+  return Capacitor.isNativePlatform()
+    || window.matchMedia('(display-mode: standalone)').matches
+    || navigator.standalone === true;
+}
+
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds)) return '00:00';
   return `${Math.floor(seconds / 60).toString().padStart(2, '0')}:${Math.floor(seconds % 60).toString().padStart(2, '0')}`;
@@ -103,6 +115,7 @@ function App() {
   const [fontSize, setFontSize] = useState(() => readStored('quran-font-size', 26));
   const [bookmark, setBookmark] = useState(() => readStored('quran-bookmark', { surah: 1, ayah: 1 }));
   const [installPrompt, setInstallPrompt] = useState(null);
+  const [appInstalled, setAppInstalled] = useState(isAppInstalled);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [adhanPageTab, setAdhanPageTab] = useState('voices');
   const [notice, setNotice] = useState('');
@@ -118,6 +131,7 @@ function App() {
   const [customAdhanUrl, setCustomAdhanUrl] = useState('');
   const [audioBookmark, setAudioBookmark] = useState(() => readStored('audio-playback-position', null));
   const [prayerClock, setPrayerClock] = useState(Date.now());
+  const [now, setNow] = useState(Date.now());
   const [scheduleDate, setScheduleDate] = useState(() => new Date().toDateString());
   const [surahQueue, setSurahQueue] = useState([]);
   const audioRef = useRef(null);
@@ -145,7 +159,7 @@ function App() {
     }
   }, [activeLocation, prayerClock]);
   const prayerRows = useMemo(() => prayerTimes ? PRAYERS.map((prayer) => ({ ...prayer, time: prayerTimes[prayer.id] })) : [], [prayerTimes]);
-  const nextPrayer = prayerRows.find((prayer) => prayer.time > prayerClock) || (prayerRows[0] ? { ...prayerRows[0], time: new Date(prayerRows[0].time.getTime() + 86400000) } : null);
+  const nextPrayer = prayerRows.find((prayer) => prayer.time > now) || (prayerRows[0] ? { ...prayerRows[0], time: new Date(prayerRows[0].time.getTime() + 86400000) } : null);
   const surah = SURAHS.find((item) => item.number === selectedSurah);
   const verses = quran?.surahs[selectedSurah - 1]?.ayahs || [];
 
@@ -163,8 +177,20 @@ function App() {
       event.preventDefault();
       setInstallPrompt(event);
     };
+    const onInstalled = () => {
+      setAppInstalled(true);
+      setInstallPrompt(null);
+    };
+    const displayMode = window.matchMedia('(display-mode: standalone)');
+    const onDisplayModeChange = () => setAppInstalled(isAppInstalled());
     window.addEventListener('beforeinstallprompt', onPrompt);
-    return () => window.removeEventListener('beforeinstallprompt', onPrompt);
+    window.addEventListener('appinstalled', onInstalled);
+    displayMode.addEventListener?.('change', onDisplayModeChange);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onPrompt);
+      window.removeEventListener('appinstalled', onInstalled);
+      displayMode.removeEventListener?.('change', onDisplayModeChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -187,13 +213,36 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      setPrayerClock(now);
-      setScheduleDate((current) => current === new Date(now).toDateString() ? current : new Date(now).toDateString());
-    }, 30000);
-    return () => window.clearInterval(timer);
-  }, []);
+    let activeDay = dateKeyForLocation(Date.now(), activeLocation);
+    const refresh = (recalculatePrayerTimes = false) => {
+      const timestamp = Date.now();
+      const nextDay = dateKeyForLocation(timestamp, activeLocation);
+      setNow(timestamp);
+      if (recalculatePrayerTimes || nextDay !== activeDay) {
+        activeDay = nextDay;
+        setPrayerClock(timestamp);
+        setScheduleDate(new Date(timestamp).toDateString());
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') refresh(true);
+    };
+    const onFocus = () => refresh(true);
+    const timer = window.setInterval(() => refresh(), 1000);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
+    let appStateListener;
+    CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) refresh(true);
+    }).then((listener) => { appStateListener = listener; })
+      .catch((error) => console.error('تعذر متابعة حالة التطبيق', error));
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
+      appStateListener?.remove();
+    };
+  }, [activeLocation]);
 
   useEffect(() => {
     if (page !== 'mushaf' || quran) return;
@@ -495,7 +544,8 @@ function App() {
 
   async function installSite() {
     if (installPrompt) {
-      await installPrompt.prompt();
+      const result = await installPrompt.prompt();
+      if (result?.outcome === 'accepted') setAppInstalled(true);
       setInstallPrompt(null);
     } else {
       showNotice('من قائمة المتصفح اختار «إضافة إلى الشاشة الرئيسية» لتثبيت الموقع.');
@@ -514,7 +564,7 @@ function App() {
 
   function remainingCountdown() {
     if (!nextPrayer) return '--:--:--';
-    const milliseconds = Math.max(0, nextPrayer.time.getTime() - prayerClock);
+    const milliseconds = Math.max(0, nextPrayer.time.getTime() - now);
     const hours = Math.floor(milliseconds / 3600000);
     const minutes = Math.floor((milliseconds % 3600000) / 60000);
     const seconds = Math.floor((milliseconds % 60000) / 1000);
@@ -549,7 +599,7 @@ function App() {
         </button>
         <div className="header-actions">
           <button className="icon-button" onClick={() => setSettingsOpen(true)} aria-label="الإعدادات">⚙</button>
-          <button className="install-small" onClick={installSite}>تثبيت التطبيق</button>
+          {!appInstalled && <button className="install-small" onClick={installSite}>تثبيت التطبيق</button>}
         </div>
       </header>
     );
@@ -773,7 +823,7 @@ function App() {
       <div className="about-logo"><Logo /></div><h1>{APP_NAME}</h1><p className="developer-line">تصميم وتطوير: {DEVELOPER_NAME}</p>
       <div className="contact-buttons"><a className="contact-button whatsapp" href={`https://wa.me/${WHATSAPP_NUMBER}`} target="_blank" rel="noreferrer"><span>◉</span> واتساب</a><a className="contact-button telegram" href={`https://t.me/${TELEGRAM_USERNAME}`} target="_blank" rel="noreferrer"><span>➤</span> تيليجرام</a></div>
       <div className="credits"><h2>المصادر</h2><ul><li>الصوتيات: <a href="https://mp3quran.net" target="_blank" rel="noreferrer">MP3Quran.net</a></li><li>النص القرآني: <a href="https://tanzil.net" target="_blank" rel="noreferrer">Tanzil Project</a></li><li>حساب المواقيت: Adhan library</li><li>المؤذنون: مشاري راشد العفاسي، أحمد النفيس، حافظ مصطفى أوزجان، كارل جينكينز (Mass for Peace)، منصور الزهراني.</li><li>ملفات الأذان من <a href="https://aladhan.com/download-adhans" target="_blank" rel="noreferrer">aladhan.com/download-adhans</a>.</li></ul></div>
-      <a className="download-apk" href={APK_URL} download>تحميل تطبيق أندرويد APK ↓</a>
+      {!appInstalled && <a className="download-apk" href={APK_URL} download>تحميل تطبيق أندرويد APK ↓</a>}
       <p className="rights-note">التلاوات متاحة مجانًا، والقرّاء وملفات الصوت مملوكة لأصحابها.</p>
     </div></div>;
   }
@@ -784,7 +834,7 @@ function App() {
       <div className="modal-heading"><div><span className="eyebrow">خليها على ذوقك</span><h2>الإعدادات والمظهر</h2></div><button className="icon-button" onClick={() => setSettingsOpen(false)}>×</button></div>
       <h3>اختار ثيمك</h3><div className="theme-grid">{THEMES.map((item) => <button key={item.id} className={`theme-preview theme-${item.id}${theme === item.id ? ' theme-active' : ''}`} onClick={() => setTheme(item.id)}><span className="theme-topline"><Logo small /><span>{item.icon}</span></span><span className="theme-card-sample"><i /><i /><i /></span><b>{item.name}</b><small>{item.hint}</small></button>)}</div>
       <h3>الموقع</h3><div className="settings-city"><select value={settings.city?.name || CITIES[0].name} onChange={(event) => { const city = CITIES.find((item) => item.name === event.target.value); setSettings((current) => ({ ...current, city, coordinates: null })); }}>{CITIES.map((city) => <option key={city.name}>{city.name}</option>)}</select><button className="button button-outline" onClick={chooseCurrentLocation}>موقعي الحالي</button></div>
-      <div className="install-area"><button className="button button-gold" onClick={installSite}>تثبيت التطبيق / Install app</button><a className="button button-outline" href={APK_URL} download>تحميل APK للأندرويد</a></div>
+      {!appInstalled && <div className="install-area"><button className="button button-gold" onClick={installSite}>تثبيت التطبيق / Install app</button><a className="button button-outline" href={APK_URL} download>تحميل APK للأندرويد</a></div>}
     </section></div>;
   }
 
