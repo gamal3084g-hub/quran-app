@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CalculationMethod, Coordinates, PrayerTimes } from 'adhan';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Geolocation } from '@capacitor/geolocation';
@@ -45,6 +45,7 @@ const AZKAR_QUICK_FILTERS = [
 const TASBIH_PRESETS = ['سبحان الله', 'الحمد لله', 'الله أكبر', 'لا إله إلا الله', 'أستغفر الله', 'الصلاة على النبي'];
 const DOWNLOAD_DIRECTORY = 'quran-downloads';
 const WEB_DOWNLOAD_CACHE = 'quran-offline-audio-v1';
+const MediaPlayer = registerPlugin('MediaPlayer');
 const NEXT_PRAYER_NOTIFICATION_ID = 980000000;
 const PRAYER_NOTIFICATION_GROUP = 'quran-prayer-notifications';
 const CITIES = [
@@ -247,6 +248,11 @@ function App() {
   const downloadWorkerRef = useRef(false);
   const activeDownloadRef = useRef(null);
   const audioObjectUrlRef = useRef(null);
+  const nativePlaybackRef = useRef(null);
+  const playbackSpeedRef = useRef(speed);
+  const repeatRef = useRef(repeat);
+  playbackSpeedRef.current = speed;
+  repeatRef.current = repeat;
   const selectedMoshaf = selectedReciter?.moshaf;
   const native = Capacitor.isNativePlatform();
 
@@ -469,23 +475,30 @@ function App() {
 
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !playing || sleepMinutes <= 0) return undefined;
+    if (!playing || sleepMinutes <= 0) return undefined;
     const timer = window.setTimeout(() => {
-      audio.pause();
+      if (native) {
+        MediaPlayer.pause().catch((error) => {
+          console.error('تعذر إيقاف المشغل الأصلي بعد مؤقّت النوم', error);
+          showNotice('تعذر إيقاف الصوت تلقائيًا.');
+        });
+      } else {
+        audio?.pause();
+      }
       setPlaying(false);
       setSleepMinutes(0);
       setNotice('انتهى مؤقّت النوم');
     }, sleepMinutes * 60000);
     return () => window.clearTimeout(timer);
-  }, [sleepMinutes, playing]);
+  }, [sleepMinutes, playing, native]);
 
   useEffect(() => () => {
-    if (customAdhanUrl) URL.revokeObjectURL(customAdhanUrl);
+    if (customAdhanUrl?.startsWith('blob:')) URL.revokeObjectURL(customAdhanUrl);
   }, [customAdhanUrl]);
 
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !('mediaSession' in navigator) || activeVoice) return;
+    if (native || !audio || !('mediaSession' in navigator) || activeVoice) return;
     navigator.mediaSession.metadata = new MediaMetadata({
       title: surah?.name || 'تلاوة القرآن الكريم',
       artist: selectedReciter?.name || 'القرآن الكريم',
@@ -496,7 +509,94 @@ function App() {
     navigator.mediaSession.setActionHandler('pause', () => { audio.pause(); setPlaying(false); });
     navigator.mediaSession.setActionHandler('previoustrack', () => changeSurah(-1));
     navigator.mediaSession.setActionHandler('nexttrack', () => changeSurah(1));
-  }, [activeVoice, selectedReciter, selectedSurah]);
+  }, [activeVoice, native, selectedReciter, selectedSurah]);
+
+  useEffect(() => {
+    if (!native) return undefined;
+    let active = true;
+    let listeners = [];
+    Promise.all([
+      MediaPlayer.addListener('position', (event) => {
+        const time = Math.max(0, Number(event.position) || 0) / 1000;
+        const length = Math.max(0, Number(event.duration) || 0) / 1000;
+        setCurrentTime(time);
+        setDuration(length);
+        setPlaying(Boolean(event.playing));
+        const context = nativePlaybackRef.current;
+        const mediaId = String(event.mediaId || '');
+        const match = mediaId.match(/^surah-(\d+)$/);
+        if (context?.type === 'quran' && match) {
+          const currentSurah = Number(match[1]);
+          context.surah = currentSurah;
+          setSelectedSurah(currentSurah);
+          if (Date.now() - lastAudioSaveRef.current > 3000) {
+            const position = { reciterId: context.reciterId, surah: currentSurah, time, speed: playbackSpeedRef.current };
+            setAudioBookmark(position);
+            saveStored('audio-playback-position', position);
+            lastAudioSaveRef.current = Date.now();
+          }
+        }
+      }),
+      MediaPlayer.addListener('mediaItem', (event) => {
+        const match = String(event.mediaId || '').match(/^surah-(\d+)$/);
+        if (!match) return;
+        const currentSurah = Number(match[1]);
+        if (nativePlaybackRef.current?.type === 'quran') nativePlaybackRef.current.surah = currentSurah;
+        setSelectedSurah(currentSurah);
+        setCurrentTime(0);
+      }),
+      MediaPlayer.addListener('ended', () => {
+        setPlaying(false);
+        setHasAudio(false);
+        setActiveVoice('');
+        nativePlaybackRef.current = null;
+      }),
+      MediaPlayer.addListener('error', (event) => {
+        const context = nativePlaybackRef.current;
+        if (context?.type === 'quran' && !fallbackAudioRef.current) {
+          fallbackAudioRef.current = true;
+          const currentSurah = context.surah;
+          nativePlaybackRef.current = { ...context, fallback: true };
+          MediaPlayer.play({
+            items: [{
+              id: `surah-${currentSurah}`,
+              url: `https://cdn.islamic.network/quran/audio-surah/128/ar.alafasy/${currentSurah}.mp3`,
+              title: SURAHS[currentSurah - 1]?.name || `سورة ${currentSurah}`,
+              artist: 'مشاري العفاسي'
+            }],
+            index: 0,
+            position: 0,
+            rate: playbackSpeedRef.current,
+            repeat: repeatRef.current
+          }).then(() => showNotice('القارئ الأساسي غير متاح؛ بنشغّل التلاوة البديلة من Islamic Network.'))
+            .catch((error) => {
+              console.error('تعذر تشغيل مصدر التلاوة البديل', error);
+              setPlaying(false);
+              setHasAudio(false);
+              showNotice('مصدر التلاوة غير متاح حاليًا. جرّب الاتصال بالإنترنت.');
+            });
+          return;
+        }
+        console.error('خطأ في مشغل Android', event.message);
+        setPlaying(false);
+        setHasAudio(false);
+        showNotice(context?.type === 'adhan' ? 'تعذر تشغيل ملف الأذان على الجهاز.' : 'تعذر تشغيل الملف الصوتي.');
+      })
+    ]).then((handles) => {
+      if (!active) {
+        handles.forEach((handle) => handle.remove());
+        return;
+      }
+      listeners = handles;
+    }).catch((error) => {
+      console.error('تعذر تهيئة مشغل Android', error);
+      showNotice('تعذر تهيئة المشغل الأصلي. أغلق التطبيق وافتحه مرة أخرى.');
+    });
+    return () => {
+      active = false;
+      listeners.forEach((handle) => handle.remove());
+    };
+  }, [native]);
 
   useEffect(() => {
     if (!native || notificationPermission !== 'granted') return;
@@ -1159,6 +1259,11 @@ function App() {
     return objectUrl;
   }
 
+  async function resolveNativeDownloadedAudio(item) {
+    const result = await Filesystem.getUri({ path: item.filePath || audioFilePath(item, 'mp3'), directory: Directory.Data });
+    return result.uri;
+  }
+
   function releaseAudioObjectUrl() {
     if (!audioObjectUrlRef.current) return;
     URL.revokeObjectURL(audioObjectUrlRef.current);
@@ -1175,16 +1280,39 @@ function App() {
       const list = queue || String(item.surah_list).split(',').map(Number);
       const url = buildSurahUrl(item, number);
       const localDownload = downloadsRef.current.find((entry) => entry.id === audioDownloadId(reciter.id, number) && entry.status === 'downloaded');
-      const playbackUrl = localDownload ? await resolveDownloadedAudio(localDownload) : url;
-      if (!localDownload) releaseAudioObjectUrl();
+      const playbackUrl = localDownload
+        ? native ? await resolveNativeDownloadedAudio(localDownload) : await resolveDownloadedAudio(localDownload)
+        : url;
+      if (!localDownload || native) releaseAudioObjectUrl();
       setSelectedReciter(reciter);
       setSelectedSurah(number);
       setSurahQueue(list);
       setActiveVoice('');
       fallbackAudioRef.current = false;
-      pendingAudioPositionRef.current = audioBookmark?.reciterId === reciter.id && audioBookmark?.surah === number ? Number(audioBookmark.time || 0) : 0;
+      pendingAudioPositionRef.current = String(audioBookmark?.reciterId) === String(reciter.id) && audioBookmark?.surah === number ? Number(audioBookmark.time || 0) : 0;
       setCurrentTime(0);
-      if (audioRef.current) {
+      if (native) {
+        const mediaItems = await Promise.all(list.map(async (surahNumber) => {
+          const saved = downloadsRef.current.find((entry) => entry.id === audioDownloadId(reciter.id, surahNumber) && entry.status === 'downloaded');
+          const mediaUrl = saved ? await resolveNativeDownloadedAudio(saved) : buildSurahUrl(item, surahNumber);
+          return {
+            id: `surah-${surahNumber}`,
+            url: mediaUrl,
+            title: SURAHS[surahNumber - 1]?.name || `سورة ${surahNumber}`,
+            artist: reciter.name
+          };
+        }));
+        setHasAudio(true);
+        nativePlaybackRef.current = { type: 'quran', reciterId: String(reciter.id), surah: number };
+        await MediaPlayer.play({
+          items: mediaItems,
+          index: list.indexOf(number),
+          position: pendingAudioPositionRef.current * 1000,
+          rate: speed,
+          repeat
+        });
+        setPlaying(true);
+      } else if (audioRef.current) {
         setHasAudio(true);
         audioRef.current.src = playbackUrl;
         audioRef.current.playbackRate = speed;
@@ -1202,7 +1330,23 @@ function App() {
       releaseAudioObjectUrl();
       setActiveVoice(voice.id);
       setPlaying(false);
-      if (audioRef.current) {
+      if (native) {
+        nativePlaybackRef.current = { type: 'adhan' };
+        setHasAudio(true);
+        await MediaPlayer.play({
+          items: [{
+            id: `adhan-${voice.id}`,
+            url: `asset:///public/adhans/${voice.file}`,
+            title: 'الأذان',
+            artist: voice.name
+          }],
+          index: 0,
+          position: 0,
+          rate: 1,
+          repeat
+        });
+        setPlaying(true);
+      } else if (audioRef.current) {
         setHasAudio(true);
         audioRef.current.src = `/adhans/${voice.file}`;
         audioRef.current.currentTime = 0;
@@ -1212,10 +1356,100 @@ function App() {
     } catch (error) {
       console.error('تعذر تشغيل ملف الأذان', error);
       setHasAudio(false);
+      nativePlaybackRef.current = null;
       showNotice('تعذر تشغيل ملف الأذان. افحص اتصالك أو جرّب ملفًا آخر.');
     }
   }
   playAdhanRef.current = playAdhan;
+
+  async function handleCustomAdhanFile(file) {
+    try {
+      releaseAudioObjectUrl();
+      setActiveVoice('custom');
+      if (native) {
+        const extension = file.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'audio';
+        const path = `custom-adhans/${Date.now()}.${extension}`;
+        const data = arrayBufferToBase64(new Uint8Array(await file.arrayBuffer()));
+        await Filesystem.writeFile({ path, data, directory: Directory.Data, recursive: true });
+        const result = await Filesystem.getUri({ path, directory: Directory.Data });
+        nativePlaybackRef.current = { type: 'adhan' };
+        setCustomAdhanUrl('native-file');
+        setHasAudio(true);
+        await MediaPlayer.play({
+          items: [{ id: 'adhan-custom', url: result.uri, title: 'الأذان', artist: 'ملفك الخاص' }],
+          index: 0,
+          position: 0,
+          rate: 1,
+          repeat
+        });
+        setPlaying(true);
+      } else {
+        const url = URL.createObjectURL(file);
+        setCustomAdhanUrl(url);
+        if (audioRef.current) {
+          audioRef.current.src = url;
+          await audioRef.current.play();
+          setPlaying(true);
+        }
+      }
+    } catch (error) {
+      console.error('تعذر تشغيل ملف الأذان المختار', error);
+      setHasAudio(false);
+      showNotice('تعذر حفظ أو تشغيل ملف الأذان المختار.');
+    }
+  }
+
+  async function seekPlayback(seconds) {
+    const time = Math.max(0, Number(seconds) || 0);
+    setCurrentTime(time);
+    try {
+      if (native) await MediaPlayer.seek({ position: Math.floor(time * 1000) });
+      else if (audioRef.current) audioRef.current.currentTime = time;
+    } catch (error) {
+      console.error('تعذر تغيير موضع التلاوة', error);
+      showNotice('تعذر تقديم أو تأخير الصوت.');
+    }
+  }
+
+  function setPlaybackRate(rate) {
+    setSpeed(rate);
+    if (native) {
+      MediaPlayer.setRate({ rate }).catch((error) => {
+        console.error('تعذر تغيير سرعة المشغل الأصلي', error);
+        showNotice('تعذر تغيير سرعة التشغيل.');
+      });
+    } else if (audioRef.current) {
+      audioRef.current.playbackRate = rate;
+    }
+  }
+
+  function toggleRepeat() {
+    setRepeat((enabled) => {
+      const next = !enabled;
+      if (native) {
+        MediaPlayer.setRepeat({ enabled: next }).catch((error) => {
+          console.error('تعذر تغيير التكرار في المشغل الأصلي', error);
+          showNotice('تعذر تغيير إعداد التكرار.');
+        });
+      }
+      return next;
+    });
+  }
+
+  function stopPlayback() {
+    if (native) {
+      MediaPlayer.stop().catch((error) => {
+        console.error('تعذر إيقاف المشغل الأصلي', error);
+        showNotice('تعذر إيقاف الصوت.');
+      });
+    } else {
+      audioRef.current?.pause();
+    }
+    setPlaying(false);
+    setHasAudio(false);
+    setActiveVoice('');
+    nativePlaybackRef.current = null;
+  }
 
   useEffect(() => {
     if (!native || !settings.adhanEnabled || document.visibilityState !== 'visible') return;
@@ -1281,6 +1515,17 @@ function App() {
   }
 
   async function togglePlayback() {
+    if (native) {
+      try {
+        if (playing) await MediaPlayer.pause();
+        else await MediaPlayer.resume();
+        setPlaying(!playing);
+      } catch (error) {
+        console.error('تعذر تغيير حالة المشغل الأصلي', error);
+        showNotice('تعذر تشغيل الصوت أو إيقافه مؤقتًا.');
+      }
+      return;
+    }
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
@@ -1689,7 +1934,7 @@ function App() {
             <button className="button button-outline" onClick={() => playAdhan(voice)}>▶ معاينة</button>
             <button className={`button ${settings.defaultVoice === voice.id ? 'button-gold' : 'button-outline'}`} onClick={() => { setSetting('defaultVoice', voice.id); showNotice(`تم اختيار ${voice.name} كصوت افتراضي`); }}>اختيار</button>
           </article>)}</div>
-          <div className="own-audio-card"><div><b>أذانك الخاص</b><small>اختار ملف صوتي من جهازك للمعاينة</small></div><label className="button button-outline">اختيار ملف<input type="file" accept="audio/*" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) { const url = URL.createObjectURL(file); setCustomAdhanUrl(url); setActiveVoice('custom'); if (audioRef.current) { audioRef.current.src = url; audioRef.current.play().then(() => setPlaying(true)).catch((error) => console.error('تعذر تشغيل الملف', error)); } } }} /></label>{customAdhanUrl && <span className="success-text">الملف جاهز للمعاينة على هذا الجهاز.</span>}</div>
+          <div className="own-audio-card"><div><b>أذانك الخاص</b><small>اختار ملف صوتي من جهازك للمعاينة</small></div><label className="button button-outline">اختيار ملف<input type="file" accept="audio/*" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) handleCustomAdhanFile(file); }} /></label>{customAdhanUrl && <span className="success-text">الملف جاهز للمعاينة على هذا الجهاز.</span>}</div>
           <p className="rights-note">أصوات الأذان معروضة مع أسماء المؤذنين. حقوق الصوت لأصحابها، ونحذف أي ملف عند طلب صاحبه.</p>
         </> : <>
           <label className="master-toggle"><span><b>تفعيل تنبيهات الصلاة</b><small>تذكير لمواعيد الصلاة على الجهاز</small></span><input type="checkbox" checked={settings.adhanEnabled} onChange={(event) => setSetting('adhanEnabled', event.target.checked)} /></label>
@@ -1963,17 +2208,16 @@ function App() {
           <div className="full-waveform">{Array.from({ length: 64 }, (_, index) => <i key={index} style={{ height: `${10 + ((index * 13 + 5) % 46)}px` }} />)}</div>
           <input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => {
             const value = Number(event.target.value);
-            if (audioRef.current) audioRef.current.currentTime = value;
-            setCurrentTime(value);
+            seekPlayback(value);
           }} aria-label="تقديم أو تأخير التلاوة" />
         </div>
         <div className="full-player-time"><span>{formatDuration(currentTime)}</span><span>{formatDuration(duration)}</span></div>
         <div className="full-player-controls">
-          <button onClick={() => setRepeat((value) => !value)} className={repeat ? 'control-active' : ''} aria-label="تكرار السورة">↻</button>
+          <button onClick={toggleRepeat} className={repeat ? 'control-active' : ''} aria-label="تكرار السورة">↻</button>
           <button onClick={() => changeSurah(-1)} disabled={Boolean(activeVoice)} aria-label="السورة السابقة">⏮</button>
           <button className="full-play-button" onClick={togglePlayback} aria-label={playing ? 'إيقاف مؤقت' : 'تشغيل'}>{playing ? 'Ⅱ' : '▶'}</button>
           <button onClick={() => changeSurah(1)} disabled={Boolean(activeVoice)} aria-label="السورة التالية">⏭</button>
-          <select value={speed} onChange={(event) => { const rate = Number(event.target.value); setSpeed(rate); if (audioRef.current) audioRef.current.playbackRate = rate; }} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select>
+          <select value={speed} onChange={(event) => setPlaybackRate(Number(event.target.value))} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select>
         </div>
         <label className="sleep-timer">مؤقّت النوم
           <select value={sleepMinutes} onChange={(event) => setSleepMinutes(Number(event.target.value))}><option value="0">إيقاف</option><option value="15">١٥ دقيقة</option><option value="30">٣٠ دقيقة</option><option value="45">٤٥ دقيقة</option><option value="60">ساعة</option></select>
@@ -2001,7 +2245,7 @@ function App() {
         <Logo small /><span>{APP_NAME}</span><a href="#" onClick={(event) => { event.preventDefault(); setPage('about'); }}>عن التطبيق والمصادر</a><span>تصميم وتطوير: {DEVELOPER_NAME}</span>
       </footer>
       <nav className="bottom-nav" aria-label="التنقل الرئيسي">{NAV_ITEMS.map((item) => <button key={item.id} className={page === item.id || (page === 'surahs' && item.id === 'reciters') || (page === 'adhan' && item.id === 'prayer') ? 'nav-active' : ''} onClick={() => setPage(item.id)}><span>{item.icon}</span><small>{item.title}</small></button>)}<button className={['about', 'more', 'azkar', 'tasbih', 'downloads'].includes(page) ? 'nav-active' : ''} onClick={() => setPage('more')}><span>⋯</span><small>المزيد</small></button></nav>
-      {hasAudio && <section className="mini-player"><button className="mini-cover" onClick={() => setPlayerOpen(true)}>♫</button><button className="mini-info mini-info-button" onClick={() => setPlayerOpen(true)}><b>{activeVoice ? 'الأذان' : surah?.name}</b><small>{activeVoice ? ADHANS.find((item) => item.id === activeVoice)?.name || 'ملفك الخاص' : selectedReciter?.name}</small></button><button className="mini-control" onClick={() => changeSurah(-1)} disabled={Boolean(activeVoice)}>⏮</button><button className="mini-control play-main" onClick={togglePlayback}>{playing ? 'Ⅱ' : '▶'}</button><button className="mini-control" onClick={() => changeSurah(1)} disabled={Boolean(activeVoice)}>⏭</button><button className="mini-control" onClick={() => { setRepeat((value) => !value); showNotice(repeat ? 'التكرار متوقف' : 'التكرار مفعّل'); }}>{repeat ? '🔁' : '↻'}</button><select className="speed-select" value={speed} onChange={(event) => { const rate = Number(event.target.value); setSpeed(rate); if (audioRef.current) audioRef.current.playbackRate = rate; }} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select><button className="mini-close" onClick={() => { audioRef.current?.pause(); setPlaying(false); setActiveVoice(''); setHasAudio(false); }}>×</button><div className="mini-progress"><span>{formatDuration(currentTime)}</span><input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => { const value = Number(event.target.value); if (audioRef.current) audioRef.current.currentTime = value; setCurrentTime(value); }} /><span>{formatDuration(duration)}</span><i className="waveform" aria-hidden="true">{Array.from({ length: 28 }, (_, index) => <b key={index} style={{ height: `${5 + ((index * 7) % 18)}px` }} />)}</i></div></section>}
+      {hasAudio && <section className="mini-player"><button className="mini-cover" onClick={() => setPlayerOpen(true)}>♫</button><button className="mini-info mini-info-button" onClick={() => setPlayerOpen(true)}><b>{activeVoice ? 'الأذان' : surah?.name}</b><small>{activeVoice ? ADHANS.find((item) => item.id === activeVoice)?.name || 'ملفك الخاص' : selectedReciter?.name}</small></button><button className="mini-control" onClick={() => changeSurah(-1)} disabled={Boolean(activeVoice)}>⏮</button><button className="mini-control play-main" onClick={togglePlayback}>{playing ? 'Ⅱ' : '▶'}</button><button className="mini-control" onClick={() => changeSurah(1)} disabled={Boolean(activeVoice)}>⏭</button><button className="mini-control" onClick={() => { toggleRepeat(); showNotice(repeat ? 'التكرار متوقف' : 'التكرار مفعّل'); }}>{repeat ? '🔁' : '↻'}</button><select className="speed-select" value={speed} onChange={(event) => setPlaybackRate(Number(event.target.value))} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select><button className="mini-close" onClick={stopPlayback}>×</button><div className="mini-progress"><span>{formatDuration(currentTime)}</span><input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => seekPlayback(Number(event.target.value))} /><span>{formatDuration(duration)}</span><i className="waveform" aria-hidden="true">{Array.from({ length: 28 }, (_, index) => <b key={index} style={{ height: `${5 + ((index * 7) % 18)}px` }} />)}</i></div></section>}
       <audio ref={audioRef} onTimeUpdate={() => {
         if (!audioRef.current) return;
         const time = audioRef.current.currentTime;
