@@ -1423,6 +1423,15 @@ function App() {
     }
   }
 
+  function changeTheme(nextTheme) {
+    if (nextTheme === theme) return;
+    if (typeof document.startViewTransition === 'function') {
+      document.startViewTransition(() => setTheme(nextTheme));
+    } else {
+      setTheme(nextTheme);
+    }
+  }
+
   function toggleRepeat() {
     setRepeat((enabled) => {
       const next = !enabled;
@@ -1705,6 +1714,14 @@ function App() {
   }
 
   function PrayerStrip() {
+    const nextIndex = prayerRows.findIndex((item) => item.time > now);
+    const previousPrayerTime = nextIndex > 0
+      ? prayerRows[nextIndex - 1]?.time.getTime()
+      : prayerRows[prayerRows.length - 1]?.time.getTime() - 86400000;
+    const nextPrayerTime = nextPrayer?.time.getTime();
+    const interval = nextPrayerTime - previousPrayerTime;
+    const progress = interval > 0 ? Math.max(0, Math.min(1, (now - previousPrayerTime) / interval)) : 0;
+    const countdownAngle = `${Math.round(progress * 360)}deg`;
     return (
       <section className="prayer-strip">
         <div className="prayer-strip-heading">
@@ -1718,7 +1735,9 @@ function App() {
         </div>
         <div className="countdown-row">
           <span>الصلاة القادمة: <b>{nextPrayer?.name || '—'}</b></span>
-          <strong dir="ltr">{remainingCountdown()}</strong>
+          <span className="countdown-ring" style={{ '--countdown-angle': countdownAngle }}>
+            <strong dir="ltr">{remainingCountdown()}</strong>
+          </span>
         </div>
       </section>
     );
@@ -2188,7 +2207,7 @@ function App() {
     if (!settingsOpen) return null;
     return <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}><section className="settings-modal" onClick={(event) => event.stopPropagation()}>
       <div className="modal-heading"><div><span className="eyebrow">خليها على ذوقك</span><h2>الإعدادات والمظهر</h2></div><button className="icon-button" onClick={() => setSettingsOpen(false)}>×</button></div>
-      <h3>اختار ثيمك</h3><div className="theme-grid">{THEMES.map((item) => <button key={item.id} className={`theme-preview theme-${item.id}${theme === item.id ? ' theme-active' : ''}`} onClick={() => setTheme(item.id)}><span className="theme-topline"><Logo small /><span>{item.icon}</span></span><span className="theme-card-sample"><i /><i /><i /></span><b>{item.name}</b><small>{item.hint}</small></button>)}</div>
+      <h3>اختار ثيمك</h3><div className="theme-grid">{THEMES.map((item) => <button key={item.id} className={`theme-preview theme-${item.id}${theme === item.id ? ' theme-active' : ''}`} onClick={() => changeTheme(item.id)}><span className="theme-topline"><Logo small /><span>{item.icon}</span></span><span className="theme-card-sample"><i /><i /><i /></span><b>{item.name}</b><small>{item.hint}</small></button>)}</div>
       <h3>الموقع</h3><div className="settings-city"><select value={settings.city?.name || CITIES[0].name} onChange={(event) => { const city = CITIES.find((item) => item.name === event.target.value); setSettings((current) => ({ ...current, city, coordinates: null })); }}>{CITIES.map((city) => <option key={city.name}>{city.name}</option>)}</select><button className="button button-outline" onClick={chooseCurrentLocation}>موقعي الحالي</button></div>
       {!appInstalled && <div className="install-area"><button className="button button-gold" onClick={installSite}>تثبيت التطبيق / Install app</button><a className="button button-outline" href={APK_URL} download>تحميل APK للأندرويد</a></div>}
     </section></div>;
@@ -2202,10 +2221,10 @@ function App() {
       <button className="full-player-close" onClick={() => setPlayerOpen(false)} aria-label="إغلاق المشغل">⌄</button>
       <div className="full-player-content">
         <span className="eyebrow">مشغّل القرآن الكريم</span>
-        <div className="full-player-art"><Logo /></div>
+        <div className={`full-player-art${playing ? ' is-playing' : ''}`}><Logo /></div>
         <h1>{title}</h1><p>{subtitle}</p>
         <div className="full-waveform-wrap">
-          <div className="full-waveform">{Array.from({ length: 64 }, (_, index) => <i key={index} style={{ height: `${10 + ((index * 13 + 5) % 46)}px` }} />)}</div>
+          <div className={`full-waveform${playing ? ' waveform-playing' : ''}`}>{Array.from({ length: 64 }, (_, index) => <i key={index} style={{ height: `${10 + ((index * 13 + 5) % 46)}px` }} />)}</div>
           <input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => {
             const value = Number(event.target.value);
             seekPlayback(value);
@@ -2240,12 +2259,12 @@ function App() {
     <div className={`app-shell theme-layout-${theme}`}>
       <div className="ambient ambient-one" /><div className="ambient ambient-two" />
       <Header />
-      <main className="main-content">{CurrentPage()}</main>
+      <main className="main-content"><div key={page} className="page-transition-shell">{CurrentPage()}</div></main>
       <footer className="site-footer">
         <Logo small /><span>{APP_NAME}</span><a href="#" onClick={(event) => { event.preventDefault(); setPage('about'); }}>عن التطبيق والمصادر</a><span>تصميم وتطوير: {DEVELOPER_NAME}</span>
       </footer>
       <nav className="bottom-nav" aria-label="التنقل الرئيسي">{NAV_ITEMS.map((item) => <button key={item.id} className={page === item.id || (page === 'surahs' && item.id === 'reciters') || (page === 'adhan' && item.id === 'prayer') ? 'nav-active' : ''} onClick={() => setPage(item.id)}><span>{item.icon}</span><small>{item.title}</small></button>)}<button className={['about', 'more', 'azkar', 'tasbih', 'downloads'].includes(page) ? 'nav-active' : ''} onClick={() => setPage('more')}><span>⋯</span><small>المزيد</small></button></nav>
-      {hasAudio && <section className="mini-player"><button className="mini-cover" onClick={() => setPlayerOpen(true)}>♫</button><button className="mini-info mini-info-button" onClick={() => setPlayerOpen(true)}><b>{activeVoice ? 'الأذان' : surah?.name}</b><small>{activeVoice ? ADHANS.find((item) => item.id === activeVoice)?.name || 'ملفك الخاص' : selectedReciter?.name}</small></button><button className="mini-control" onClick={() => changeSurah(-1)} disabled={Boolean(activeVoice)}>⏮</button><button className="mini-control play-main" onClick={togglePlayback}>{playing ? 'Ⅱ' : '▶'}</button><button className="mini-control" onClick={() => changeSurah(1)} disabled={Boolean(activeVoice)}>⏭</button><button className="mini-control" onClick={() => { toggleRepeat(); showNotice(repeat ? 'التكرار متوقف' : 'التكرار مفعّل'); }}>{repeat ? '🔁' : '↻'}</button><select className="speed-select" value={speed} onChange={(event) => setPlaybackRate(Number(event.target.value))} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select><button className="mini-close" onClick={stopPlayback}>×</button><div className="mini-progress"><span>{formatDuration(currentTime)}</span><input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => seekPlayback(Number(event.target.value))} /><span>{formatDuration(duration)}</span><i className="waveform" aria-hidden="true">{Array.from({ length: 28 }, (_, index) => <b key={index} style={{ height: `${5 + ((index * 7) % 18)}px` }} />)}</i></div></section>}
+      {hasAudio && <section className="mini-player"><button className={`mini-cover${playing ? ' is-playing' : ''}`} onClick={() => setPlayerOpen(true)}>♫</button><button className="mini-info mini-info-button" onClick={() => setPlayerOpen(true)}><b>{activeVoice ? 'الأذان' : surah?.name}</b><small>{activeVoice ? ADHANS.find((item) => item.id === activeVoice)?.name || 'ملفك الخاص' : selectedReciter?.name}</small></button><button className="mini-control" onClick={() => changeSurah(-1)} disabled={Boolean(activeVoice)}>⏮</button><button className="mini-control play-main" onClick={togglePlayback}>{playing ? 'Ⅱ' : '▶'}</button><button className="mini-control" onClick={() => changeSurah(1)} disabled={Boolean(activeVoice)}>⏭</button><button className="mini-control" onClick={() => { toggleRepeat(); showNotice(repeat ? 'التكرار متوقف' : 'التكرار مفعّل'); }}>{repeat ? '🔁' : '↻'}</button><select className="speed-select" value={speed} onChange={(event) => setPlaybackRate(Number(event.target.value))} aria-label="سرعة التشغيل"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option></select><button className="mini-close" onClick={stopPlayback}>×</button><div className="mini-progress"><span>{formatDuration(currentTime)}</span><input type="range" min="0" max={duration || 0} value={Math.min(currentTime, duration || 0)} onChange={(event) => seekPlayback(Number(event.target.value))} /><span>{formatDuration(duration)}</span><i className={`waveform${playing ? ' waveform-playing' : ''}`} aria-hidden="true">{Array.from({ length: 28 }, (_, index) => <b key={index} style={{ height: `${5 + ((index * 7) % 18)}px` }} />)}</i></div></section>}
       <audio ref={audioRef} onTimeUpdate={() => {
         if (!audioRef.current) return;
         const time = audioRef.current.currentTime;
