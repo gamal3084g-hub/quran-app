@@ -117,10 +117,26 @@ function App() {
   const [activeLetter, setActiveLetter] = useState('');
   const [selectedReciter, setSelectedReciter] = useState(null);
   const [selectedSurah, setSelectedSurah] = useState(1);
+  const [pagesData, setPagesData] = useState(null);
+  const [mushafPage, setMushafPage] = useState(() => Math.min(604, Math.max(1, Number(readStored('mushaf-current-page', readStored('mushaf-page-bookmark', readStored('quran-bookmark', { page: 1 }).page))) || 1)));
+  const [mushafBookmark, setMushafBookmark] = useState(() => {
+    const savedPage = readStored('mushaf-page-bookmark', null);
+    return savedPage === null ? null : Math.min(604, Math.max(1, Number(savedPage) || 1));
+  });
+  const [mushafPageInput, setMushafPageInput] = useState(() => String(Math.min(604, Math.max(1, Number(readStored('mushaf-current-page', 1)) || 1))));
+  const [pageFlip, setPageFlip] = useState('');
   const [favorites, setFavorites] = useState(() => readStored('favorites', []));
   const [quranSearch, setQuranSearch] = useState('');
   const [fontSize, setFontSize] = useState(() => readStored('quran-font-size', 26));
-  const [bookmark, setBookmark] = useState(() => readStored('quran-bookmark', { surah: 1, ayah: 1 }));
+  const [bookmark, setBookmark] = useState(() => {
+    const savedBookmark = readStored('quran-bookmark', { surah: 1, ayah: 1 }) || {};
+    const savedSurah = Number(savedBookmark.surah);
+    return {
+      ...savedBookmark,
+      surah: Number.isInteger(savedSurah) && savedSurah >= 1 && savedSurah <= SURAHS.length ? savedSurah : 1,
+      ayah: Math.max(1, Number(savedBookmark.ayah) || 1)
+    };
+  });
   const [installPrompt, setInstallPrompt] = useState(null);
   const [appInstalled, setAppInstalled] = useState(isAppInstalled);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -153,6 +169,10 @@ function App() {
   const playAdhanRef = useRef(null);
   const playedPrayerTimesRef = useRef(new Set());
   const mushafRef = useRef(null);
+  const mushafTouchStartRef = useRef(null);
+  const pageFlipTimerRef = useRef(null);
+  const pendingSurahRef = useRef(null);
+  const legacyMushafBookmarkRef = useRef(readStored('mushaf-current-page', null) === null && readStored('mushaf-page-bookmark', null) === null);
   const selectedMoshaf = selectedReciter?.moshaf;
   const native = Capacitor.isNativePlatform();
 
@@ -174,7 +194,21 @@ function App() {
   const prayerRows = useMemo(() => prayerTimes ? PRAYERS.map((prayer) => ({ ...prayer, time: prayerTimes[prayer.id] })) : [], [prayerTimes]);
   const nextPrayer = prayerRows.find((prayer) => prayer.time > now) || (prayerRows[0] ? { ...prayerRows[0], time: new Date(prayerRows[0].time.getTime() + 86400000) } : null);
   const surah = SURAHS.find((item) => item.number === selectedSurah);
-  const verses = quran?.surahs[selectedSurah - 1]?.ayahs || [];
+  const mushafPageData = pagesData?.pages[mushafPage - 1];
+  const verseByAyah = useMemo(() => {
+    const lookup = new Map();
+    quran?.surahs.forEach((item) => item.ayahs.forEach((ayah) => lookup.set(`${item.number}:${ayah.number}`, ayah)));
+    return lookup;
+  }, [quran]);
+  const pageAyahs = useMemo(() => (mushafPageData?.ayahs || []).map(([surahNumber, ayahNumber]) => ({
+    ...verseByAyah.get(`${surahNumber}:${ayahNumber}`),
+    surah: surahNumber
+  })).filter((ayah) => ayah.number), [mushafPageData, verseByAyah]);
+  const pageByAyah = useMemo(() => {
+    const lookup = new Map();
+    pagesData?.pages.forEach((item) => item.ayahs.forEach(([surahNumber, ayahNumber]) => lookup.set(`${surahNumber}:${ayahNumber}`, item.number)));
+    return lookup;
+  }, [pagesData]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -261,14 +295,48 @@ function App() {
   }, [activeLocation]);
 
   useEffect(() => {
-    if (page !== 'mushaf' || quran) return;
-    import('./data/quran.json')
-      .then((module) => setQuran(module.default))
+    if (page !== 'mushaf' || (quran && pagesData)) return;
+    Promise.all([import('./data/quran.json'), import('./data/pages.json')])
+      .then(([quranModule, pagesModule]) => {
+        setQuran(quranModule.default);
+        setPagesData(pagesModule.default);
+      })
       .catch((error) => {
         console.error('تعذر تحميل نص المصحف', error);
         showNotice('حصلت مشكلة في تحميل نص المصحف. حدّث الصفحة وحاول تاني.');
       });
-  }, [page, quran]);
+  }, [page, quran, pagesData]);
+
+  useEffect(() => {
+    if (!pagesData || page !== 'mushaf') return;
+    if (pendingSurahRef.current) {
+      const targetPage = pageByAyah.get(`${pendingSurahRef.current}:1`);
+      if (targetPage) setMushafPage(targetPage);
+      pendingSurahRef.current = null;
+    }
+  }, [page, pagesData, pageByAyah]);
+
+  useEffect(() => {
+    if (!pagesData || !legacyMushafBookmarkRef.current) return;
+    const oldBookmark = readStored('quran-bookmark', null);
+    const bookmarkedPage = oldBookmark && pageByAyah.get(`${oldBookmark.surah}:${oldBookmark.ayah}`);
+    if (bookmarkedPage) setMushafPage(bookmarkedPage);
+    legacyMushafBookmarkRef.current = false;
+  }, [pagesData, pageByAyah]);
+
+  useEffect(() => {
+    if (!mushafPageData || !pageAyahs.length) return;
+    const lastAyah = pageAyahs[pageAyahs.length - 1];
+    setMushafPageInput(String(mushafPage));
+    saveStored('mushaf-current-page', mushafPage);
+    const lastRead = { surah: lastAyah.surah, ayah: lastAyah.number, page: mushafPage };
+    setBookmark(lastRead);
+    saveStored('quran-bookmark', lastRead);
+  }, [mushafPage, mushafPageData, pageAyahs]);
+
+  useEffect(() => () => {
+    if (pageFlipTimerRef.current) window.clearTimeout(pageFlipTimerRef.current);
+  }, []);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -829,10 +897,42 @@ function App() {
     const query = normalizeArabic(quranSearch);
     const results = [];
     quran.surahs.forEach((item, surahIndex) => item.ayahs.forEach((ayah, ayahIndex) => {
-      if (normalizeArabic(ayah.text).includes(query) && results.length < 60) results.push({ surah: surahIndex + 1, ayah: ayahIndex + 1, text: ayah.text });
+      if (normalizeArabic(ayah.text).includes(query) && results.length < 60) {
+        const surah = surahIndex + 1;
+        const ayahNumber = ayahIndex + 1;
+        results.push({ surah, ayah: ayahNumber, page: pageByAyah.get(`${surah}:${ayahNumber}`), text: ayah.text });
+      }
     }));
     return results;
-  }, [quranSearch]);
+  }, [pageByAyah, quran, quranSearch]);
+
+  function navigateMushafPage(target, direction) {
+    const nextPage = Math.min(604, Math.max(1, Number(target) || 1));
+    if (nextPage === mushafPage) {
+      setMushafPageInput(String(nextPage));
+      return;
+    }
+    if (pageFlipTimerRef.current) window.clearTimeout(pageFlipTimerRef.current);
+    setPageFlip(direction);
+    setMushafPage(nextPage);
+    pageFlipTimerRef.current = window.setTimeout(() => setPageFlip(''), 380);
+  }
+
+  function openSurahInMushaf(number) {
+    if (pagesData) {
+      const targetPage = pageByAyah.get(`${number}:1`);
+      if (targetPage) navigateMushafPage(targetPage, targetPage < mushafPage ? 'previous' : 'next');
+    } else {
+      pendingSurahRef.current = number;
+    }
+    setPage('mushaf');
+  }
+
+  function jumpToJuz(number) {
+    const start = pagesData?.juzStarts[number - 1];
+    const targetPage = start && pageByAyah.get(`${start[0]}:${start[1]}`);
+    if (targetPage) navigateMushafPage(targetPage, targetPage < mushafPage ? 'previous' : 'next');
+  }
 
   function Header() {
     return (
@@ -898,10 +998,10 @@ function App() {
         </div>
         <div className="section-heading section-heading-tight">
           <div><span className="eyebrow">ختمتك مستنياك</span><h2>آخر موضع قراءة</h2></div>
-          <button className="text-button" onClick={() => { setSelectedSurah(bookmark.surah); setPage('mushaf'); }}>تابع القراءة ←</button>
+          <button className="text-button" onClick={() => setPage('mushaf')}>تابع القراءة ←</button>
         </div>
-        <button className="continue-card" onClick={() => { setSelectedSurah(bookmark.surah); setPage('mushaf'); }}>
-          <span className="continue-medallion">۞</span><span><small>{SURAHS[bookmark.surah - 1]?.name || 'الفاتحة'}</small><b>الآية رقم {bookmark.ayah}</b></span><span className="continue-progress"><i /></span><span className="arrow-circle">←</span>
+        <button className="continue-card" onClick={() => setPage('mushaf')}>
+          <span className="continue-medallion">۞</span><span><small>{SURAHS[bookmark.surah - 1]?.name || 'الفاتحة'}</small><b>الآية {bookmark.ayah} · صفحة {bookmark.page || mushafPage}</b></span><span className="continue-progress"><i /></span><span className="arrow-circle">←</span>
         </button>
         {audioReciter && <button className="continue-card audio-continue-card" onClick={() => playSurah(audioBookmark.surah, audioReciter)}>
           <span className="continue-medallion">♫</span><span><small>استكمل استماعك · {audioReciter.name}</small><b>{SURAHS[audioBookmark.surah - 1]?.name} · {formatDuration(audioBookmark.time)}</b></span><span className="continue-progress"><i /></span><span className="arrow-circle">▶</span>
@@ -952,7 +1052,7 @@ function App() {
         <div className="surah-list">
           {SURAHS.filter((item) => !selectedReciter || available.includes(item.number)).map((item) => (
             <article key={item.number} className={`surah-row${selectedSurah === item.number ? ' surah-current' : ''}`}>
-              <button className="surah-open" onClick={() => { setSelectedSurah(item.number); if (selectedReciter) playSurah(item.number); else setPage('mushaf'); }}>
+              <button className="surah-open" onClick={() => { if (selectedReciter) { setSelectedSurah(item.number); playSurah(item.number); } else openSurahInMushaf(item.number); }}>
                 <span className="surah-number">{String(item.number).padStart(3, '0')}</span><span className="surah-name">{item.name}<small>سورة {item.number < 87 ? 'مكية' : 'مدنية'}</small></span>
               </button>
               <button className={`favorite-button${isFavorite('s', item.number) ? ' favorite-on' : ''}`} onClick={() => toggleFavorite('s', item.number)} aria-label="إضافة للمفضلة">♡</button>
@@ -965,33 +1065,59 @@ function App() {
   }
 
   function MushafPage() {
-    const list = quran?.surahs[selectedSurah - 1];
+    const pageSurahs = [...new Set(pageAyahs.map((ayah) => ayah.surah))];
+    const currentMushafSurah = mushafPageData?.start.surah || selectedSurah;
+    const juzOptions = Array.from({ length: 30 }, (_, index) => index + 1);
+    const onMushafTouchEnd = (event) => {
+      if (mushafTouchStartRef.current === null) return;
+      const deltaX = event.changedTouches[0].clientX - mushafTouchStartRef.current;
+      mushafTouchStartRef.current = null;
+      if (Math.abs(deltaX) < 55) return;
+      navigateMushafPage(mushafPage + (deltaX < 0 ? 1 : -1), deltaX < 0 ? 'next' : 'previous');
+    };
     return (
       <div className="page mushaf-page" ref={mushafRef}>
-        <div className="page-title mushaf-title"><span className="eyebrow">مصحف المدينة · النص العثماني</span><h1>اقرأ على مهل</h1></div>
+        <div className="page-title mushaf-title"><span className="eyebrow">مصحف المدينة · النص العثماني</span><h1>اقرأ على مهل</h1><p>صفحة {mushafPage} من 604 · اقلب بالسحب أو أزرار التنقل.</p></div>
         <div className="mushaf-controls">
-          <button className="button button-outline" onClick={() => setSelectedSurah(Math.max(1, selectedSurah - 1))}>السورة السابقة</button>
-          <select value={selectedSurah} onChange={(event) => setSelectedSurah(Number(event.target.value))}>{SURAHS.map((item) => <option key={item.number} value={item.number}>{item.name}</option>)}</select>
-          <button className="button button-outline" onClick={() => setSelectedSurah(Math.min(114, selectedSurah + 1))}>التالية</button>
+          <button className="button button-outline" disabled={mushafPage <= 1} onClick={() => navigateMushafPage(mushafPage - 1, 'previous')}>الصفحة السابقة</button>
+          <select aria-label="الانتقال إلى سورة" value={currentMushafSurah} onChange={(event) => openSurahInMushaf(Number(event.target.value))}>{SURAHS.map((item) => <option key={item.number} value={item.number}>{item.name}</option>)}</select>
+          <button className="button button-outline" disabled={mushafPage >= 604} onClick={() => navigateMushafPage(mushafPage + 1, 'next')}>الصفحة التالية</button>
+          <label className="mushaf-page-jump">رقم الصفحة<input type="number" min="1" max="604" value={mushafPageInput} onChange={(event) => setMushafPageInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') navigateMushafPage(mushafPageInput, Number(mushafPageInput) < mushafPage ? 'previous' : 'next'); }} /></label>
+          <button className="button button-outline" onClick={() => navigateMushafPage(mushafPageInput, Number(mushafPageInput) < mushafPage ? 'previous' : 'next')}>اذهب</button>
+          <label className="mushaf-juz-select">الجزء<select aria-label="الانتقال إلى جزء" value={mushafPageData?.juz || 1} onChange={(event) => jumpToJuz(Number(event.target.value))}>{juzOptions.map((juz) => <option key={juz} value={juz}>الجزء {juz}</option>)}</select></label>
           <label className="font-control">حجم الخط <input type="range" min="20" max="42" value={fontSize} onChange={(event) => { setFontSize(Number(event.target.value)); saveStored('quran-font-size', Number(event.target.value)); }} /></label>
         </div>
-        <div className="mushaf-sheet">
-          <div className="mushaf-surah-name"><span>۞</span><h2>{list?.name}</h2><span>۞</span></div>
-          {selectedSurah !== 1 && selectedSurah !== 9 && <p className="basmala">بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ</p>}
-          {quran ? <div className="quran-text" style={{ fontSize: `${fontSize}px` }}>
-            {verses.map((ayah) => <React.Fragment key={ayah.number}><span>{ayah.text} </span><span className="ayah-marker">۞{ayah.number}۞</span> </React.Fragment>)}
+        <div
+          className={`mushaf-sheet${pageFlip ? ` page-flip-${pageFlip}` : ''}`}
+          onTouchStart={(event) => { mushafTouchStartRef.current = event.touches[0].clientX; }}
+          onTouchEnd={onMushafTouchEnd}
+          onTouchCancel={() => { mushafTouchStartRef.current = null; }}
+          aria-live="polite"
+        >
+          <div className="mushaf-page-heading"><span>الجزء {mushafPageData?.juz || '—'}</span><b>{pageSurahs.map((number) => SURAHS[number - 1]?.name).filter(Boolean).join(' · ') || 'المصحف الشريف'}</b><span>صفحة {mushafPage}</span></div>
+          {pagesData ? <div className="quran-text" style={{ fontSize: `${fontSize}px` }}>
+            {pageAyahs.map((ayah) => <React.Fragment key={`${ayah.surah}:${ayah.number}`}>
+              {ayah.number === 1 && <div className="mushaf-surah-name"><span>۞</span><h2>{SURAHS[ayah.surah - 1]?.name}</h2><span>۞</span></div>}
+              <span>{ayah.text} </span><span className="ayah-marker">۞{ayah.number}۞</span>{' '}
+            </React.Fragment>)}
           </div> : <div className="skeleton-lines" aria-label="جاري تحميل نص المصحف"><i /><i /><i /><i /></div>}
           <div className="mushaf-bottom">
-            <button className="button button-outline" onClick={() => { setBookmark({ surah: selectedSurah, ayah: verses.length }); saveStored('quran-bookmark', { surah: selectedSurah, ayah: verses.length }); showNotice('اتحفظ آخر موضع قراءة'); }}>احفظ موضع القراءة</button>
-            {selectedReciter && <button className="button button-gold" onClick={() => playSurah(selectedSurah)}>استمع للسورة ♫</button>}
+            <button className={`button ${mushafBookmark === mushafPage ? 'button-gold' : 'button-outline'}`} onClick={() => { setMushafBookmark(mushafPage); saveStored('mushaf-page-bookmark', mushafPage); showNotice(`اتحفظت الصفحة ${mushafPage} في العلامات`); }}>احفظ علامة الصفحة</button>
+            {mushafBookmark && mushafBookmark !== mushafPage && <button className="button button-outline" onClick={() => navigateMushafPage(mushafBookmark, mushafBookmark < mushafPage ? 'previous' : 'next')}>اذهب للعلامة · {mushafBookmark}</button>}
+            {selectedReciter && <button className="button button-gold" onClick={() => playSurah(pageAyahs[0]?.surah || selectedSurah)}>استمع للسورة ♫</button>}
+          </div>
+          <div className="mushaf-pagination">
+            <button className="button button-outline" disabled={mushafPage <= 1} onClick={() => navigateMushafPage(mushafPage - 1, 'previous')}>← السابقة</button>
+            <span>{mushafPage} / 604</span>
+            <button className="button button-outline" disabled={mushafPage >= 604} onClick={() => navigateMushafPage(mushafPage + 1, 'next')}>التالية →</button>
           </div>
         </div>
         <div className="search-section">
           <h2>ابحث في القرآن</h2>
           <label className="search-field"><span>⌕</span><input value={quranSearch} onChange={(event) => setQuranSearch(event.target.value)} placeholder="اكتب كلمة من الآية..." /></label>
-          {quranSearch && <div className="search-results">{foundVerses.map((result) => <button key={`${result.surah}-${result.ayah}`} onClick={() => { setSelectedSurah(result.surah); setBookmark({ surah: result.surah, ayah: result.ayah }); mushafRef.current?.scrollIntoView({ behavior: 'smooth' }); }}><span>{result.text}</span><small>{SURAHS[result.surah - 1].name} · آية {result.ayah}</small></button>)}{foundVerses.length === 0 && <small>مفيش نتائج مطابقة.</small>}</div>}
+          {quranSearch && <div className="search-results">{foundVerses.map((result) => <button key={`${result.surah}-${result.ayah}`} onClick={() => { if (result.page) navigateMushafPage(result.page, result.page < mushafPage ? 'previous' : 'next'); mushafRef.current?.scrollIntoView({ behavior: 'smooth' }); }}><span>{result.text}</span><small>{SURAHS[result.surah - 1].name} · آية {result.ayah} · صفحة {result.page || '—'}</small></button>)}{foundVerses.length === 0 && <small>مفيش نتائج مطابقة.</small>}</div>}
         </div>
-        <p className="tanzil-credit">Quran text: <a href="https://tanzil.net" target="_blank" rel="noreferrer">Tanzil Project (tanzil.net)</a></p>
+        <p className="tanzil-credit">Quran text: <a href="https://tanzil.net" target="_blank" rel="noreferrer">Tanzil Project (tanzil.net)</a> · تقسيم الصفحات من بيانات Tanzil؛ العرض نصّي وليس صور المصحف المطبوعة.</p>
       </div>
     );
   }

@@ -75,6 +75,8 @@ git push -u origin main
 
 - الصوتيات وقائمة القراء: [MP3Quran.net](https://mp3quran.net). القراء والتسجيلات ملك لأصحابها، وكل التلاوات مجانية.
 - نص القرآن العثماني محليًا: [Tanzil Project](https://tanzil.net)، إصدار 1.1. النص كما ورد من المصدر دون تغيير. شروط Tanzil تمنع تعديل نص القرآن، وتطلب ذكر المصدر والرابط.
+- أرقام صفحات المصحف وأجزاءه مأخوذة من [بيانات Tanzil للقرآن](https://tanzil.net/res/text/metadata/quran-data.js)، المرخصة بموجب CC BY 3.0.
+- المصحف داخل التطبيق تخطيط نصّي للآيات وليس صور صفحات المصحف المطبوع.
 - حساب مواقيت الصلاة: مكتبة [Adhan](https://github.com/batoulapps/adhan-js).
 - الأذان: [aladhan.com/download-adhans](https://aladhan.com/download-adhans)، بأسماء المؤذنين الظاهرة في صفحة الأذان داخل التطبيق.
 - تصميم وتطوير: جمال.
