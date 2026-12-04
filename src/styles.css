@@ -209,6 +209,15 @@ html[data-theme="sunset"] {
 .prayer-detail-card > b { color: var(--accent); font-size: 17px; }
 .prayer-detail-next { border-color: var(--accent); background: var(--accent-soft); }
 .notice-card { display: flex; align-items: flex-start; gap: 12px; margin: 18px 0; padding: 15px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface-soft); }
+.adhan-checklist { margin: 20px 0; padding: 17px; border: 1px solid var(--line); border-radius: 19px; background: var(--surface-raised); }
+.adhan-checklist .section-heading { margin-top: 0; }
+.checklist-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+.checklist-item b, .checklist-item small { display: block; }
+.checklist-item b { font-size: 12px; }
+.checklist-item small, .checklist-note { color: var(--muted); font-size: 10px; }
+.checklist-item .button { min-height: 34px; padding: 7px 10px; font-size: 10px; }
+.checklist-note { margin: 11px 0 0; line-height: 1.8; }
+.test-adhan-button { margin-left: 8px; }
 .notice-card > span { color: var(--accent); font-size: 20px; }
 .notice-card p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
 .web-only-notice { border-color: var(--accent); background: var(--accent-soft); }

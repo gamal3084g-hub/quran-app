@@ -133,12 +133,17 @@ function App() {
   const [prayerClock, setPrayerClock] = useState(Date.now());
   const [now, setNow] = useState(Date.now());
   const [scheduleDate, setScheduleDate] = useState(() => new Date().toDateString());
+  const [scheduledUntil, setScheduledUntil] = useState(() => readStored('adhan-scheduled-until', ''));
+  const [notificationPermission, setNotificationPermission] = useState('unknown');
+  const [exactAlarmPermission, setExactAlarmPermission] = useState('unknown');
+  const [batteryUnrestricted, setBatteryUnrestricted] = useState(null);
   const [surahQueue, setSurahQueue] = useState([]);
   const audioRef = useRef(null);
   const fallbackAudioRef = useRef(false);
   const pendingAudioPositionRef = useRef(0);
   const lastAudioSaveRef = useRef(0);
   const playAdhanRef = useRef(null);
+  const playedPrayerTimesRef = useRef(new Set());
   const mushafRef = useRef(null);
   const selectedMoshaf = selectedReciter?.moshaf;
   const native = Capacitor.isNativePlatform();
@@ -233,7 +238,10 @@ function App() {
     window.addEventListener('focus', onFocus);
     let appStateListener;
     CapacitorApp.addListener('appStateChange', ({ isActive }) => {
-      if (isActive) refresh(true);
+      if (isActive) {
+        refresh(true);
+        refreshAndroidPermissions().catch((error) => console.error('تعذر تحديث حالة الصلاحيات', error));
+      }
     }).then((listener) => { appStateListener = listener; })
       .catch((error) => console.error('تعذر متابعة حالة التطبيق', error));
     return () => {
@@ -295,8 +303,15 @@ function App() {
 
   useEffect(() => {
     if (!native) return undefined;
+    refreshAndroidPermissions().catch((error) => console.error('تعذر قراءة صلاحيات الجهاز', error));
+    return undefined;
+  }, [native]);
+
+  useEffect(() => {
+    if (!native) return undefined;
     const onVisible = () => {
       if (document.visibilityState === 'visible' && settings.adhanEnabled) {
+        refreshAndroidPermissions().catch((error) => console.error('تعذر تحديث حالة الصلاحيات', error));
         scheduleNotifications(false).catch((error) => {
           console.error('تعذر تحديث تنبيهات الصلاة عند العودة للتطبيق', error);
           setNotice('تعذر تحديث مواعيد الأذان. افتح إعدادات التنبيهات وحاول مرة أخرى.');
@@ -320,6 +335,21 @@ function App() {
   }, [native]);
 
   const setSetting = (key, value) => setSettings((current) => ({ ...current, [key]: value }));
+
+  async function refreshAndroidPermissions() {
+    if (!native) return;
+    const [notifications, exact] = await Promise.all([
+      LocalNotifications.checkPermissions(),
+      LocalNotifications.checkExactNotificationSetting()
+    ]);
+    setNotificationPermission(notifications.display);
+    setExactAlarmPermission(exact.exact_alarm);
+    const plugin = window.Capacitor?.Plugins?.AdhanSettings;
+    if (plugin?.getBatteryStatus) {
+      const battery = await plugin.getBatteryStatus();
+      setBatteryUnrestricted(Boolean(battery.unrestricted));
+    }
+  }
 
   function showNotice(message) {
     setNotice(message);
@@ -373,12 +403,13 @@ function App() {
       });
     }
     const pending = await LocalNotifications.getPending();
-    if (pending.notifications.length) await LocalNotifications.cancel({ notifications: pending.notifications });
+    const prayerIds = pending.notifications.filter((item) => item.id < 990000000);
+    if (prayerIds.length) await LocalNotifications.cancel({ notifications: prayerIds });
     const schedule = [];
     const today = new Date();
     const coordinates = new Coordinates(activeLocation.lat, activeLocation.lon);
     const method = CalculationMethod.Egyptian();
-    for (let day = 0; day < 7; day += 1) {
+    for (let day = 0; day < 14; day += 1) {
       const date = dateForLocation(today.getTime(), activeLocation, day);
       const calculated = new PrayerTimes(coordinates, date, method);
       PRAYERS.forEach((prayer, index) => {
@@ -400,6 +431,11 @@ function App() {
       });
     }
     if (schedule.length) await LocalNotifications.schedule({ notifications: schedule });
+    const lastDate = dateForLocation(today.getTime(), activeLocation, 13);
+    const until = new Intl.DateTimeFormat('ar-EG', { dateStyle: 'long', timeZone: activeLocation.timeZone }).format(lastDate);
+    setScheduledUntil(until);
+    saveStored('adhan-scheduled-until', until);
+    await refreshAndroidPermissions();
   }
 
   async function chooseCurrentLocation() {
@@ -476,6 +512,20 @@ function App() {
   }
   playAdhanRef.current = playAdhan;
 
+  useEffect(() => {
+    if (!native || !settings.adhanEnabled || document.visibilityState !== 'visible') return;
+    const duePrayer = prayerRows.find((prayer) => {
+      const elapsed = now - prayer.time.getTime();
+      return elapsed >= 0 && elapsed < 10000 && !playedPrayerTimesRef.current.has(prayer.time.getTime());
+    });
+    if (!duePrayer) return;
+    const preferences = settings.prayerSettings[duePrayer.id] || {};
+    if (!preferences.enabled || preferences.silent) return;
+    playedPrayerTimesRef.current.add(duePrayer.time.getTime());
+    const voiceId = preferences.voice || (duePrayer.id === 'fajr' ? settings.fajrVoice : settings.defaultVoice);
+    playAdhan(ADHANS.find((voice) => voice.id === voiceId) || ADHANS[0]);
+  }, [native, now, prayerRows, settings]);
+
   async function changeSurah(direction) {
     const list = surahQueue.length ? surahQueue : String(selectedMoshaf?.surah_list || '').split(',').map(Number);
     if (!list.length) return;
@@ -549,6 +599,64 @@ function App() {
       setInstallPrompt(null);
     } else {
       showNotice('من قائمة المتصفح اختار «إضافة إلى الشاشة الرئيسية» لتثبيت الموقع.');
+    }
+
+    async function scheduleTestAdhan() {
+      if (!native) {
+        showNotice('تنبيه الأذان في الخلفية متاح في تطبيق Android فقط.');
+        return;
+      }
+      try {
+        const voice = ADHANS.find((item) => item.id === settings.defaultVoice) || ADHANS[0];
+        await LocalNotifications.schedule({
+          notifications: [{
+            id: 990000001,
+            title: 'تجربة الأذان',
+            body: 'ده تنبيه تجريبي بعد دقيقة.',
+            schedule: { at: new Date(Date.now() + 60000), allowWhileIdle: true },
+            channelId: `adhan-${voice.id}`,
+            sound: voice.id,
+            extra: { prayerId: 'test', voice: voice.file }
+          }]
+        });
+        showNotice('اتحدد اختبار الأذان، هيظهر بعد دقيقة.');
+      } catch (error) {
+        console.error('تعذر جدولة اختبار الأذان', error);
+        showNotice('تعذر جدولة الاختبار. راجع صلاحيات الإشعارات والمنبّهات الدقيقة.');
+      }
+    }
+
+    async function requestNotificationPermission() {
+      try {
+        const result = await LocalNotifications.requestPermissions();
+        await refreshAndroidPermissions();
+        if (result.display === 'granted') await scheduleNotifications(false);
+      } catch (error) {
+        console.error('تعذر طلب صلاحية الإشعارات', error);
+        showNotice('تعذر طلب صلاحية الإشعارات من أندرويد.');
+      }
+    }
+
+    async function requestExactAlarmPermission() {
+      try {
+        const result = await LocalNotifications.changeExactNotificationSetting();
+        await refreshAndroidPermissions();
+        if (result.exact_alarm === 'granted') await scheduleNotifications(false);
+      } catch (error) {
+        console.error('تعذر فتح إعداد المنبّهات الدقيقة', error);
+        showNotice('افتح إعدادات التطبيق واسمح بالمنبّهات الدقيقة.');
+      }
+    }
+
+    async function requestBatterySettings() {
+      try {
+        const plugin = window.Capacitor?.Plugins?.AdhanSettings;
+        if (plugin?.openBatterySettings) await plugin.openBatterySettings();
+        else showNotice('افتح معلومات التطبيق ← البطارية ← غير مقيّد.');
+      } catch (error) {
+        console.error('تعذر فتح إعداد البطارية', error);
+        showNotice('افتح معلومات التطبيق ← البطارية ← غير مقيّد.');
+      }
     }
   }
 
@@ -762,7 +870,15 @@ function App() {
           <select aria-label="اختيار المدينة" value={settings.city?.name || CITIES[0].name} onChange={(event) => { const city = CITIES.find((item) => item.name === event.target.value); setSettings((current) => ({ ...current, city, coordinates: null })); }}>{CITIES.map((city) => <option key={city.name}>{city.name}</option>)}</select>
         </div>
         <div className="prayer-list">{prayerRows.map((prayer, index) => <article key={prayer.id} className={`prayer-detail-card${nextPrayer?.id === prayer.id ? ' prayer-detail-next' : ''}`}><span className="prayer-number">0{index + 1}</span><span className="prayer-detail-name">{prayer.name}<small>{nextPrayer?.id === prayer.id ? `متبقي ${remainingCountdown()}` : 'على توقيت موقعك'}</small></span><b>{timeText(prayer.time, activeLocation.timeZone)}</b></article>)}</div>
-        <div className="notice-card"><span>◷</span><p>{native ? 'التنبيهات بتتجدول على أندرويد للأيام السبعة الجاية.' : 'الأذان في وقته بالظبط والتطبيق مقفول شغال في تطبيق الأندرويد فقط. على الموقع يشتغل والصفحة مفتوحة.'}</p></div>
+        <div className="notice-card"><span>◷</span><p>{native ? `الأذان متجدول لحد ${scheduledUntil || 'جاري الحساب'}.` : 'الأذان في وقته بالظبط والتطبيق مقفول شغال في تطبيق الأندرويد فقط. على الموقع يشتغل والصفحة مفتوحة.'}</p></div>
+        {native && <section className="adhan-checklist">
+          <div className="section-heading section-heading-tight"><div><span className="eyebrow">إعداد الجهاز</span><h2>تأكد إن الأذان هيوصل</h2></div></div>
+          <div className="checklist-item"><span><b>إشعارات التطبيق</b><small>{notificationPermission === 'granted' ? 'مسموح' : notificationPermission === 'denied' ? 'مقفول' : 'جارٍ التحقق'}</small></span><button className="button button-outline" onClick={requestNotificationPermission}>إعداد الإشعارات</button></div>
+          <div className="checklist-item"><span><b>المنبّهات الدقيقة</b><small>{exactAlarmPermission === 'granted' ? 'مسموح' : exactAlarmPermission === 'denied' ? 'مقفول' : 'جارٍ التحقق'}</small></span><button className="button button-outline" onClick={requestExactAlarmPermission}>إعداد المنبّهات</button></div>
+          <div className="checklist-item"><span><b>البطارية غير مقيّدة</b><small>{batteryUnrestricted === null ? 'جارٍ التحقق' : batteryUnrestricted ? 'مفعّل' : 'غير مفعّل'}</small></span><button className="button button-outline" onClick={requestBatterySettings}>إعداد البطارية</button></div>
+          <p className="checklist-note">على أجهزة Xiaomi وOppo وRealme وHuawei، فعّل «التشغيل التلقائي / Autostart» واختر «بدون قيود / No restrictions» من إعدادات البطارية.</p>
+        </section>}
+        <button className="button button-outline test-adhan-button" onClick={scheduleTestAdhan}>جرّب الأذان بعد دقيقة</button>
         <button className="button button-gold" onClick={() => { setPage('adhan'); setAdhanPageTab('settings'); }}>إعداد تنبيهات الصلاة</button>
       </div>
     );
