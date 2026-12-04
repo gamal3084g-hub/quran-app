@@ -34,6 +34,8 @@ const PRAYERS = [
   { id: 'maghrib', name: 'المغرب' },
   { id: 'isha', name: 'العشاء' }
 ];
+const NEXT_PRAYER_NOTIFICATION_ID = 980000000;
+const PRAYER_NOTIFICATION_GROUP = 'quran-prayer-notifications';
 const CITIES = [
   { name: 'القاهرة', lat: 30.0444, lon: 31.2357, timeZone: 'Africa/Cairo' },
   { name: 'الإسكندرية', lat: 31.2001, lon: 29.9187, timeZone: 'Africa/Cairo' },
@@ -49,6 +51,11 @@ const DEFAULT_SETTINGS = {
   adhanEnabled: true,
   defaultVoice: ADHANS[0].id,
   fajrVoice: ADHANS[0].id,
+  nextPrayerNotification: true,
+  prePrayerReminderMinutes: 0,
+  fridayAlKahfReminder: false,
+  morningAzkarReminder: false,
+  eveningAzkarReminder: false,
   prayerSettings: Object.fromEntries(PRAYERS.map((prayer) => [prayer.id, { enabled: true, silent: false, offset: 0, voice: '' }]))
 };
 const normalizeArabic = (value) => value.normalize('NFD').replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/[ئىي]/g, 'ي').replace(/[ؤو]/g, 'و').replace(/\s+/g, '').trim();
@@ -137,6 +144,7 @@ function App() {
   const [notificationPermission, setNotificationPermission] = useState('unknown');
   const [exactAlarmPermission, setExactAlarmPermission] = useState('unknown');
   const [batteryUnrestricted, setBatteryUnrestricted] = useState(null);
+  const [permissionIntroOpen, setPermissionIntroOpen] = useState(false);
   const [surahQueue, setSurahQueue] = useState([]);
   const audioRef = useRef(null);
   const fallbackAudioRef = useRef(false);
@@ -294,23 +302,26 @@ function App() {
   }, [activeVoice, selectedReciter, selectedSurah]);
 
   useEffect(() => {
-    if (!native || !settings.adhanEnabled) return;
+    if (!native || notificationPermission !== 'granted') return;
     scheduleNotifications().catch((error) => {
       console.error('تعذر جدولة الأذان', error);
       setNotice('حصلت مشكلة في جدولة التنبيهات. راجع صلاحيات الإشعارات والمنبّهات الدقيقة.');
     });
-  }, [native, settings, scheduleDate]);
+  }, [native, notificationPermission, settings, scheduleDate]);
 
   useEffect(() => {
     if (!native) return undefined;
-    refreshAndroidPermissions().catch((error) => console.error('تعذر قراءة صلاحيات الجهاز', error));
+    const seenIntro = localStorage.getItem('adhan-permission-intro-seen') === 'true';
+    refreshAndroidPermissions().then((status) => {
+      if (status.notificationPermission !== 'granted' && !seenIntro) setPermissionIntroOpen(true);
+    }).catch((error) => console.error('تعذر قراءة صلاحيات الجهاز', error));
     return undefined;
   }, [native]);
 
   useEffect(() => {
     if (!native) return undefined;
     const onVisible = () => {
-      if (document.visibilityState === 'visible' && settings.adhanEnabled) {
+      if (document.visibilityState === 'visible' && notificationPermission === 'granted') {
         refreshAndroidPermissions().catch((error) => console.error('تعذر تحديث حالة الصلاحيات', error));
         scheduleNotifications(false).catch((error) => {
           console.error('تعذر تحديث تنبيهات الصلاة عند العودة للتطبيق', error);
@@ -320,24 +331,34 @@ function App() {
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [native, settings]);
+  }, [native, notificationPermission, settings]);
 
   useEffect(() => {
     if (!native) return undefined;
     let listener;
     LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
+      if (event.notification.extra?.type !== 'adhan') return;
       const file = event.notification.extra?.voice;
       const voice = ADHANS.find((item) => item.file === file) || ADHANS[0];
       setPage('adhan');
       playAdhanRef.current?.(voice);
     }).then((handle) => { listener = handle; }).catch((error) => console.error('تعذر ربط فتح إشعار الأذان', error));
-    return () => { listener?.remove(); };
+    let receivedListener;
+    LocalNotifications.addListener('localNotificationReceived', (event) => {
+      if (event.extra?.type === 'next-prayer-event') {
+        window.setTimeout(() => scheduleCurrentNextPrayer().catch((error) => console.error('تعذر تحديث الصلاة القادمة', error)), 1500);
+      }
+    }).then((handle) => { receivedListener = handle; }).catch((error) => console.error('تعذر متابعة إشعارات الصلاة', error));
+    return () => {
+      listener?.remove();
+      receivedListener?.remove();
+    };
   }, [native]);
 
   const setSetting = (key, value) => setSettings((current) => ({ ...current, [key]: value }));
 
   async function refreshAndroidPermissions() {
-    if (!native) return;
+    if (!native) return { notificationPermission: 'unknown', exactAlarmPermission: 'unknown' };
     const [notifications, exact] = await Promise.all([
       LocalNotifications.checkPermissions(),
       LocalNotifications.checkExactNotificationSetting()
@@ -349,6 +370,7 @@ function App() {
       const battery = await plugin.getBatteryStatus();
       setBatteryUnrestricted(Boolean(battery.unrestricted));
     }
+    return { notificationPermission: notifications.display, exactAlarmPermission: exact.exact_alarm };
   }
 
   function showNotice(message) {
@@ -392,6 +414,14 @@ function App() {
       sound: undefined,
       vibration: false
     });
+    await LocalNotifications.createChannel({
+      id: 'next-prayer',
+      name: 'الصلاة القادمة',
+      description: 'تذكير صامت بموعد الصلاة القادمة',
+      importance: 2,
+      sound: undefined,
+      vibration: false
+    });
     for (const voice of ADHANS) {
       await LocalNotifications.createChannel({
         id: `adhan-${voice.id}`,
@@ -403,39 +433,136 @@ function App() {
       });
     }
     const pending = await LocalNotifications.getPending();
-    const prayerIds = pending.notifications.filter((item) => item.id < 990000000);
+    const prayerIds = pending.notifications.filter((item) => item.id < 900000000 && item.id !== NEXT_PRAYER_NOTIFICATION_ID);
     if (prayerIds.length) await LocalNotifications.cancel({ notifications: prayerIds });
     const schedule = [];
     const today = new Date();
     const coordinates = new Coordinates(activeLocation.lat, activeLocation.lon);
     const method = CalculationMethod.Egyptian();
+    const days = [];
     for (let day = 0; day < 14; day += 1) {
       const date = dateForLocation(today.getTime(), activeLocation, day);
       const calculated = new PrayerTimes(coordinates, date, method);
+      days.push({ date, calculated });
+    }
+    const lastDate = dateForLocation(today.getTime(), activeLocation, 14);
+    days.push({ date: lastDate, calculated: new PrayerTimes(coordinates, lastDate, method) });
+
+    for (let day = 0; day < 14; day += 1) {
+      const { date, calculated } = days[day];
       PRAYERS.forEach((prayer, index) => {
         const preferences = settings.prayerSettings[prayer.id] || {};
-        if (!preferences.enabled) return;
         const at = new Date(calculated[prayer.id].getTime() + Number(preferences.offset || 0) * 60000);
-        if (at <= new Date()) return;
         const voiceId = preferences.voice || (prayer.id === 'fajr' ? settings.fajrVoice : settings.defaultVoice);
         const voice = ADHANS.find((item) => item.id === voiceId) || ADHANS[0];
-        schedule.push({
-          id: (date.getDate() * 10000) + (day * 100) + index + 10,
-          title: `حان الآن موعد صلاة ${prayer.name}`,
-          body: preferences.silent ? 'حيّ على الصلاة' : `استعد للصلاة — ${settings.city?.name || 'موقعك الحالي'}`,
-          schedule: { at, allowWhileIdle: true },
-          channelId: preferences.silent ? 'adhan-silent' : `adhan-${voice.id}`,
-          sound: preferences.silent ? undefined : voice.id,
-          extra: { prayerId: prayer.id, voice: voice.file }
-        });
+        if (at <= new Date()) return;
+        if (settings.adhanEnabled && preferences.enabled) {
+          schedule.push({
+            id: (date.getDate() * 10000) + (day * 100) + index + 10,
+            title: `حان الآن موعد صلاة ${prayer.name}`,
+            body: preferences.silent ? 'حيّ على الصلاة' : `استعد للصلاة — ${settings.city?.name || 'موقعك الحالي'}`,
+            schedule: { at, allowWhileIdle: true },
+            channelId: preferences.silent ? 'adhan-silent' : `adhan-${voice.id}`,
+            sound: preferences.silent ? undefined : voice.id,
+            group: PRAYER_NOTIFICATION_GROUP,
+            extra: { prayerId: prayer.id, voice: voice.file, type: 'adhan' }
+          });
+        }
+        if (settings.nextPrayerNotification) {
+          const following = index === PRAYERS.length - 1 ? PRAYERS[0] : PRAYERS[index + 1];
+          const followingDay = index === PRAYERS.length - 1 ? days[day + 1] : days[day];
+          const followingTime = new Date(followingDay.calculated[following.id].getTime());
+          schedule.push({
+            id: 600000000 + (day * 10) + index,
+            title: `الصلاة القادمة: ${following.name}`,
+            body: `الساعة ${timeText(followingTime, activeLocation.timeZone)}`,
+            schedule: { at, allowWhileIdle: true },
+            channelId: 'next-prayer',
+            ongoing: false,
+            group: PRAYER_NOTIFICATION_GROUP,
+            extra: { type: 'next-prayer-event', prayerId: following.id }
+          });
+        }
+        const reminderMinutes = Number(settings.prePrayerReminderMinutes || 0);
+        const reminderAt = new Date(at.getTime() - reminderMinutes * 60000);
+        if (reminderMinutes > 0 && preferences.enabled && reminderAt > new Date()) {
+          schedule.push({
+            id: 700000000 + (day * 10) + index,
+            title: `اقترب موعد صلاة ${prayer.name}`,
+            body: `متبقي ${reminderMinutes} دقائق`,
+            schedule: { at: reminderAt, allowWhileIdle: true },
+            channelId: 'adhan-silent',
+            group: PRAYER_NOTIFICATION_GROUP,
+            extra: { type: 'pre-prayer', prayerId: prayer.id }
+          });
+        }
       });
+      if (settings.fridayAlKahfReminder && date.getDay() === 5) {
+        const at = new Date(date);
+        at.setHours(9, 0, 0, 0);
+        if (at > new Date()) schedule.push({
+          id: 710000000 + day,
+          title: 'تذكير يوم الجمعة',
+          body: 'لا تنس قراءة سورة الكهف.',
+          schedule: { at, allowWhileIdle: true },
+          channelId: 'adhan-silent',
+          group: PRAYER_NOTIFICATION_GROUP,
+          extra: { type: 'friday-kahf' }
+        });
+      }
+      if (settings.morningAzkarReminder) {
+        const at = new Date(date);
+        at.setHours(6, 30, 0, 0);
+        if (at > new Date()) schedule.push({
+          id: 720000000 + (day * 2),
+          title: 'أذكار الصباح',
+          body: 'حان وقت أذكار الصباح.',
+          schedule: { at, allowWhileIdle: true },
+          channelId: 'adhan-silent',
+          group: PRAYER_NOTIFICATION_GROUP,
+          extra: { type: 'morning-azkar' }
+        });
+      }
+      if (settings.eveningAzkarReminder) {
+        const at = new Date(date);
+        at.setHours(17, 0, 0, 0);
+        if (at > new Date()) schedule.push({
+          id: 720000001 + (day * 2),
+          title: 'أذكار المساء',
+          body: 'حان وقت أذكار المساء.',
+          schedule: { at, allowWhileIdle: true },
+          channelId: 'adhan-silent',
+          group: PRAYER_NOTIFICATION_GROUP,
+          extra: { type: 'evening-azkar' }
+        });
+      }
     }
     if (schedule.length) await LocalNotifications.schedule({ notifications: schedule });
-    const lastDate = dateForLocation(today.getTime(), activeLocation, 13);
-    const until = new Intl.DateTimeFormat('ar-EG', { dateStyle: 'long', timeZone: activeLocation.timeZone }).format(lastDate);
+    await scheduleCurrentNextPrayer();
+    const until = new Intl.DateTimeFormat('ar-EG', { dateStyle: 'long', timeZone: activeLocation.timeZone }).format(days[13].date);
     setScheduledUntil(until);
     saveStored('adhan-scheduled-until', until);
     await refreshAndroidPermissions();
+  }
+
+  async function scheduleCurrentNextPrayer() {
+    const delivered = await LocalNotifications.getDeliveredNotifications();
+    const currentNotification = delivered.notifications.filter((item) => item.id === NEXT_PRAYER_NOTIFICATION_ID);
+    if (currentNotification.length) {
+      await LocalNotifications.removeDeliveredNotifications({ notifications: currentNotification });
+    }
+    if (!settings.nextPrayerNotification || notificationPermission !== 'granted' || !nextPrayer) return;
+    await LocalNotifications.schedule({
+      notifications: [{
+        id: NEXT_PRAYER_NOTIFICATION_ID,
+        title: `الصلاة القادمة: ${nextPrayer.name}`,
+        body: `الساعة ${timeText(nextPrayer.time, activeLocation.timeZone)}`,
+        channelId: 'next-prayer',
+        ongoing: true,
+        group: PRAYER_NOTIFICATION_GROUP,
+        extra: { type: 'next-prayer-current', prayerId: nextPrayer.id }
+      }]
+    });
   }
 
   async function chooseCurrentLocation() {
@@ -600,63 +727,72 @@ function App() {
     } else {
       showNotice('من قائمة المتصفح اختار «إضافة إلى الشاشة الرئيسية» لتثبيت الموقع.');
     }
+  }
 
-    async function scheduleTestAdhan() {
-      if (!native) {
-        showNotice('تنبيه الأذان في الخلفية متاح في تطبيق Android فقط.');
-        return;
-      }
-      try {
-        const voice = ADHANS.find((item) => item.id === settings.defaultVoice) || ADHANS[0];
-        await LocalNotifications.schedule({
-          notifications: [{
-            id: 990000001,
-            title: 'تجربة الأذان',
-            body: 'ده تنبيه تجريبي بعد دقيقة.',
-            schedule: { at: new Date(Date.now() + 60000), allowWhileIdle: true },
-            channelId: `adhan-${voice.id}`,
-            sound: voice.id,
-            extra: { prayerId: 'test', voice: voice.file }
-          }]
-        });
-        showNotice('اتحدد اختبار الأذان، هيظهر بعد دقيقة.');
-      } catch (error) {
-        console.error('تعذر جدولة اختبار الأذان', error);
-        showNotice('تعذر جدولة الاختبار. راجع صلاحيات الإشعارات والمنبّهات الدقيقة.');
-      }
+  async function scheduleTestAdhan() {
+    if (!native) {
+      showNotice('تنبيه الأذان في الخلفية متاح في تطبيق Android فقط.');
+      return;
     }
-
-    async function requestNotificationPermission() {
-      try {
-        const result = await LocalNotifications.requestPermissions();
-        await refreshAndroidPermissions();
-        if (result.display === 'granted') await scheduleNotifications(false);
-      } catch (error) {
-        console.error('تعذر طلب صلاحية الإشعارات', error);
-        showNotice('تعذر طلب صلاحية الإشعارات من أندرويد.');
-      }
+    try {
+      const voice = ADHANS.find((item) => item.id === settings.defaultVoice) || ADHANS[0];
+      await LocalNotifications.schedule({
+        notifications: [{
+          id: 990000001,
+          title: 'تجربة الأذان',
+          body: 'ده تنبيه تجريبي بعد دقيقة.',
+          schedule: { at: new Date(Date.now() + 60000), allowWhileIdle: true },
+          channelId: `adhan-${voice.id}`,
+          sound: voice.id,
+          group: PRAYER_NOTIFICATION_GROUP,
+          extra: { prayerId: 'test', voice: voice.file, type: 'adhan' }
+        }]
+      });
+      showNotice('اتحدد اختبار الأذان، هيظهر بعد دقيقة.');
+    } catch (error) {
+      console.error('تعذر جدولة اختبار الأذان', error);
+      showNotice('تعذر جدولة الاختبار. راجع صلاحيات الإشعارات والمنبّهات الدقيقة.');
     }
+  }
 
-    async function requestExactAlarmPermission() {
-      try {
-        const result = await LocalNotifications.changeExactNotificationSetting();
-        await refreshAndroidPermissions();
-        if (result.exact_alarm === 'granted') await scheduleNotifications(false);
-      } catch (error) {
-        console.error('تعذر فتح إعداد المنبّهات الدقيقة', error);
-        showNotice('افتح إعدادات التطبيق واسمح بالمنبّهات الدقيقة.');
-      }
+  async function requestNotificationPermission() {
+    try {
+      const result = await LocalNotifications.requestPermissions();
+      localStorage.setItem('adhan-permission-intro-seen', 'true');
+      setPermissionIntroOpen(false);
+      await refreshAndroidPermissions();
+      if (result.display === 'granted') await scheduleNotifications(false);
+      else showNotice('تقدر تسمح بالإشعارات من إعدادات التطبيق في أي وقت.');
+    } catch (error) {
+      console.error('تعذر طلب صلاحية الإشعارات', error);
+      showNotice('تعذر طلب صلاحية الإشعارات من أندرويد.');
     }
+  }
 
-    async function requestBatterySettings() {
-      try {
-        const plugin = window.Capacitor?.Plugins?.AdhanSettings;
-        if (plugin?.openBatterySettings) await plugin.openBatterySettings();
-        else showNotice('افتح معلومات التطبيق ← البطارية ← غير مقيّد.');
-      } catch (error) {
-        console.error('تعذر فتح إعداد البطارية', error);
-        showNotice('افتح معلومات التطبيق ← البطارية ← غير مقيّد.');
-      }
+  function dismissPermissionIntro() {
+    localStorage.setItem('adhan-permission-intro-seen', 'true');
+    setPermissionIntroOpen(false);
+  }
+
+  async function requestExactAlarmPermission() {
+    try {
+      const result = await LocalNotifications.changeExactNotificationSetting();
+      await refreshAndroidPermissions();
+      if (result.exact_alarm === 'granted') await scheduleNotifications(false);
+    } catch (error) {
+      console.error('تعذر فتح إعداد المنبّهات الدقيقة', error);
+      showNotice('افتح إعدادات التطبيق واسمح بالمنبّهات الدقيقة.');
+    }
+  }
+
+  async function requestBatterySettings() {
+    try {
+      const plugin = window.Capacitor?.Plugins?.AdhanSettings;
+      if (plugin?.openBatterySettings) await plugin.openBatterySettings();
+      else showNotice('افتح معلومات التطبيق ← البطارية ← غير مقيّد.');
+    } catch (error) {
+      console.error('تعذر فتح إعداد البطارية', error);
+      showNotice('افتح معلومات التطبيق ← البطارية ← غير مقيّد.');
     }
   }
 
@@ -911,6 +1047,14 @@ function App() {
               </div>
             </article>;
           })}</div>
+          <section className="reminder-settings">
+            <h2>تنبيهات إضافية</h2>
+            <label className="reminder-row"><span><b>إشعار الصلاة القادمة</b><small>إشعار صامت ثابت بموعد الصلاة التالية</small></span><input type="checkbox" checked={settings.nextPrayerNotification} onChange={(event) => setSetting('nextPrayerNotification', event.target.checked)} /></label>
+            <label className="reminder-row"><span><b>تذكير قبل الصلاة</b><small>إشعار صامت قبل الموعد المحدد</small></span><select value={settings.prePrayerReminderMinutes} onChange={(event) => setSetting('prePrayerReminderMinutes', Number(event.target.value))}><option value="0">إيقاف</option><option value="5">٥ دقائق</option><option value="10">١٠ دقائق</option><option value="15">١٥ دقيقة</option></select></label>
+            <label className="reminder-row"><span><b>تذكير سورة الكهف</b><small>صباح يوم الجمعة</small></span><input type="checkbox" checked={settings.fridayAlKahfReminder} onChange={(event) => setSetting('fridayAlKahfReminder', event.target.checked)} /></label>
+            <label className="reminder-row"><span><b>أذكار الصباح</b><small>تذكير يومي الساعة ٦:٣٠ صباحًا</small></span><input type="checkbox" checked={settings.morningAzkarReminder} onChange={(event) => setSetting('morningAzkarReminder', event.target.checked)} /></label>
+            <label className="reminder-row"><span><b>أذكار المساء</b><small>تذكير يومي الساعة ٥ مساءً</small></span><input type="checkbox" checked={settings.eveningAzkarReminder} onChange={(event) => setSetting('eveningAzkarReminder', event.target.checked)} /></label>
+          </section>
           <div className="battery-card"><b>خلي الأذان يوصل في معاده</b><p>على أندرويد، اختار «غير مقيّد» لاستخدام البطارية للتطبيق. ده بيساعد النظام ما يوقفش التنبيهات بالخلفية.</p><button className="button button-outline" onClick={async () => {
             const plugin = window.Capacitor?.Plugins?.AdhanSettings;
             if (plugin?.openBatterySettings) await plugin.openBatterySettings();
@@ -1027,6 +1171,11 @@ function App() {
       }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={handleAudioEnded} onError={handleAudioError} />
       {settingsOpen && SettingsPanel()}
       {playerOpen && FullPlayerPanel()}
+      {permissionIntroOpen && <div className="modal-backdrop permission-intro-backdrop"><section className="settings-modal permission-intro">
+        <span className="permission-icon">◷</span><span className="eyebrow">تنبيه الصلاة</span><h2>اسمح للتطبيق يوصّلك الأذان</h2>
+        <p>هنستخدم الإشعارات عشان نذكّرك بمواعيد الصلاة. المواقيت بتتحسب على جهازك، ومش محتاجة إنترنت. تقدر تغيّر الإعدادات أو توقف التنبيهات في أي وقت.</p>
+        <div className="install-area"><button className="button button-gold" onClick={requestNotificationPermission}>السماح بالإشعارات</button><button className="button button-outline" onClick={dismissPermissionIntro}>مش دلوقتي</button></div>
+      </section></div>}
       {notice && <div className="toast" role="status">{notice}</div>}
     </div>
   );
