@@ -3,15 +3,16 @@ import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig({
+  base: '/quran-app/',
   plugins: [
     react(),
     VitePWA({
       registerType: 'prompt',
       includeAssets: ['favicon.svg', 'icons/icon.svg'],
       manifest: {
-        name: 'القرآن الكريم',
-        short_name: 'القرآن الكريم',
-        description: 'تلاوات القرآن الكريم ومواقيت الصلاة',
+        name: 'ENGLISH QUEST - GAMAL EDITION',
+        short_name: 'English Quest',
+        description: 'Learn English through an immersive, game-based journey.',
         lang: 'ar',
         dir: 'rtl',
         display: 'standalone',
@@ -29,11 +30,6 @@ export default defineConfig({
             urlPattern: /^https:\/\/fonts\.(?:googleapis|gstatic)\.com\/.*/i,
             handler: 'CacheFirst',
             options: { cacheName: 'google-fonts', expiration: { maxEntries: 12, maxAgeSeconds: 31536000 } }
-          },
-          {
-            urlPattern: /\/adhans\/.*\.mp3$/i,
-            handler: 'CacheFirst',
-            options: { cacheName: 'adhan-audio', expiration: { maxEntries: 7, maxAgeSeconds: 31536000 } }
           }
         ]
       }

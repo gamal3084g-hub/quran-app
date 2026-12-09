@@ -1,6 +1,6 @@
 {
   "appId": "com.gamal.quranapp",
-  "appName": "القرآن الكريم",
+  "appName": "English Quest",
   "webDir": "dist",
   "server": {
     "androidScheme": "https"

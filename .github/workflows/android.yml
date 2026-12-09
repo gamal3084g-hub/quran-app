@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build English Quest Android APK
 
 on:
   workflow_dispatch:
@@ -57,7 +57,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: quran-app-debug
+          name: english-quest-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
@@ -70,8 +70,8 @@ jobs:
         run: |
           TAG="v${VERSION_CODE}"
           APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          TITLE="Quran App ${VERSION_NAME}"
-          NOTES="Android release ${VERSION_NAME} (versionCode ${VERSION_CODE})."
+          TITLE="English Quest ${VERSION_NAME}"
+          NOTES="ENGLISH QUEST — GAMAL EDITION Android release ${VERSION_NAME} (versionCode ${VERSION_CODE})."
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK" --clobber
